@@ -987,6 +987,35 @@ describe('vercel()', () => {
     await expect(team.me()).rejects.toMatchObject({ status: 403, code: 'reauthentication_required' })
   })
 
+  it("asks for the credential again once when Vercel's API says it expired, as a long wait outlives a login's access token", async () => {
+    const api = fakeMessageboard()
+    // The credential is asked for on each request, as a login is: the first has expired, and asking again refreshes it.
+    const logins = ['expired', 'user:u_jb']
+    const sent: string[] = []
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const login = logins.length > 1 ? logins.shift()! : logins[0]!
+      sent.push(String(input))
+      if (login === 'expired') return Response.json({ error: { code: 'forbidden', message: 'Not authorized', invalidToken: true } }, { status: 403 })
+      return as(api, login)(input, init)
+    }) as typeof globalThis.fetch
+    const handle = board({ backend: vercel({ team: 'team_test', api: API, fetch, files: api.files }) })
+    const posted = await handle.post('dev', { text: 'still here' })
+    // The refused request goes again, as it was.
+    expect(sent[1]).toBe(sent[0])
+    expect((await handleOn(api).channel('dev').messages()).messages.map((message) => message.id)).toEqual([posted.id])
+  })
+
+  it("says a token Vercel's API won't take as expired needs a new login, after one more try", async () => {
+    let tries = 0
+    const dead = (async () => {
+      tries++
+      return Response.json({ error: { code: 'forbidden', message: 'Not authorized', invalidToken: true } }, { status: 403 })
+    }) as typeof fetch
+    const team = board({ backend: vercel({ team: 'team_test', api: API, fetch: dead, files: fakeMessageboard().files }) })
+    await expect(team.me()).rejects.toMatchObject({ status: 403, code: 'invalid_token' })
+    expect(tries).toBe(2)
+  })
+
   it("names a message's channel from the message's own answer where the API sends it, asking for no channel", async () => {
     const api = fakeMessageboard({ channelNames: true })
     const team = handleOn(api)
@@ -1213,6 +1242,8 @@ describe('vercel()', () => {
     try {
       const log = await pong.upload({ data: new TextEncoder().encode('log'), name: 'a.log' })
       const video = new Uint8Array(ATTACHMENT_BYTES_MAX + 1).fill(7)
+      // An MP4's `ftyp` box, which Vercel's API checks a video/mp4 starts with.
+      video.set([0x66, 0x74, 0x79, 0x70], 4)
       const after = await pong.upload({ data: video, name: 'after.mp4', type: 'video/mp4' })
       expect(api.requests.filter((r) => r.endsWith('/complete'))).toHaveLength(2)
       const posted = await pong.post('dev', { text: 'before and after', attachments: [log.id, after.id] })
@@ -2764,7 +2795,7 @@ describe('vercel()', () => {
       basePath: '/api/board',
       sync: { slack: slack({ adapter: s.adapter }, channels({ C1: 'general' })) },
     })
-    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3])
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3])
     s.served.set('https://files.slack.test/shot.png', png)
     // The deployment's first request: nothing has registered its sync key with the API yet.
     const webhook = await pong.fetch(

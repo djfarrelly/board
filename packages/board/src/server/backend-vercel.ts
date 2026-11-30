@@ -809,6 +809,7 @@ export function createVercel(options: VercelOptions, environment: VercelEnvironm
     // A 429 did nothing. A 502, 503 or 504 may have: only a request the API can tell it has seen goes again.
     const repeatable = (method !== 'POST' && method !== 'PATCH') || typeof (init.body as { operationId?: unknown } | undefined)?.operationId === 'string'
     const started = Date.now()
+    let renewed = false
     for (let attempt = 0; ; attempt++) {
       let response: Response
       try {
@@ -854,7 +855,16 @@ export function createVercel(options: VercelOptions, environment: VercelEnvironm
         init.signal?.throwIfAborted()
         continue
       }
-      const error = (body as { error?: { code?: string; message?: string; reason?: unknown; saml?: unknown } } | undefined)?.error
+      const error = (body as { error?: { code?: string; message?: string; reason?: unknown; saml?: unknown; invalidToken?: unknown } } | undefined)?.error
+      // A token that expired while this ran, as a long wait outlives a login's access token: the API did nothing
+      // with it, and the credential is asked for again on each try, which refreshes a login. Once, so a token
+      // that's revoked or the one passed fails here as it is.
+      if (response.status === 403 && error?.invalidToken === true && !renewed && !init.signal?.aborted) {
+        renewed = true
+        await pause(retryWait(0, null), init.signal)
+        init.signal?.throwIfAborted()
+        continue
+      }
       if (response.status === 429) throw throttled(response, error?.code ?? 'rate_limited', attempt, Date.now() - started)
       const refused = new HttpError(response.status, refusalCode(response.status, error) ?? 'remote_error', error?.message ?? `Vercel's API answered ${response.status}`)
       // What a code says more of: why a claim was lost.
@@ -2938,6 +2948,18 @@ export function createVercel(options: VercelOptions, environment: VercelEnvironm
     return error
   }
 
+  /** Finishes an upload. The API says which check refused it, and bytes that aren't the type their name says are the uploader's to fix. */
+  async function completeUpload(who: Who, id: string): Promise<ApiAttachment> {
+    try {
+      return (await api<{ attachment: ApiAttachment }>(who, 'POST', await onBoard(who, `/attachments/${encodeURIComponent(id)}/complete`))).attachment
+    } catch (error) {
+      if (error instanceof HttpError && error.code === 'attachment_mismatch' && reasons.get(error) === 'media_type') {
+        throw new HttpError(422, 'attachment_type_mismatch', "the file's bytes aren't the image or video type its name says")
+      }
+      throw error
+    }
+  }
+
   /** One write to a task route, `/tasks` and `path` after it, with an operation ID of its own. */
   async function taskWrite(who: Who, path: string, body: Record<string, unknown>, about: { id?: string; signal?: AbortSignal } = {}): Promise<Made> {
     try {
@@ -3378,8 +3400,7 @@ export function createVercel(options: VercelOptions, environment: VercelEnvironm
       // A presigned URL: plain fetch, so this deployment's credentials never reach the bucket.
       const put = await filesFetch(started.upload.url, { method: started.upload.method, headers: started.upload.headers, body: bytes, redirect: 'error' })
       if (!put.ok) throw new HttpError(502, 'upload_failed', `the upload to Vercel's storage answered ${put.status}`)
-      const { attachment } = await api<{ attachment: ApiAttachment }>(who, 'POST', await onBoard(who, `/attachments/${encodeURIComponent(started.attachment.id)}/complete`))
-      return { attachment: fileOf(attachment) }
+      return { attachment: fileOf(await completeUpload(who, started.attachment.id)) }
     },
     // A file bigger than a request goes straight to Vercel's storage, on the URL the API signs for its size, type, and digest.
     async uploadStart(caller, { name, type, size, sha256 }) {
@@ -3392,8 +3413,7 @@ export function createVercel(options: VercelOptions, environment: VercelEnvironm
     },
     async uploadFinish(caller, { id }) {
       const who = whoOf(caller)
-      const { attachment } = await api<{ attachment: ApiAttachment }>(who, 'POST', await onBoard(who, `/attachments/${encodeURIComponent(id)}/complete`))
-      return { attachment: fileOf(attachment) }
+      return { attachment: fileOf(await completeUpload(who, id)) }
     },
     async attachment(caller, { id }, signal) {
       const who = whoOf(caller)
