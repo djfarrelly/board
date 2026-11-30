@@ -77,13 +77,28 @@ describe('vb tasks create --file', () => {
     expect(await misused(['none', '--file', '/nowhere/plan.json'])).toBe("error: Can't read /nowhere/plan.json. There's no such file.")
     // A file of prose is the likeliest slip, --file carried over from post: it says what --file is here.
     expect(await misused(['none', '--file', await planFile('not json', 'notes.txt')])).toMatch(/^error: \S+notes\.txt isn't JSON: --file on tasks create is a plan of tasks\.$/)
+    // With one task's options too, it's still the file that's wrong: the way out is the same command, the file on stdin as its text.
+    const notes = await planFile('# fix the flaky test\n\nit fails one run in ten', 'notes.md')
+    const prose = await vb(['tasks', 'create', 'prose', '--file', notes, '--label', 'step=fix'])
+    expect([prose.code, prose.stdout]).toEqual([2, ''])
+    expect(prose.stderr.replaceAll(notes, 'notes.md').split('\n').slice(0, 3)).toEqual([
+      "error: notes.md isn't JSON: --file on tasks create is a plan of tasks.",
+      '',
+      "  One task's text goes on stdin, as -: vb tasks create prose --label step=fix - < notes.md",
+    ])
+    const piped = await vb(['tasks', 'create', 'prose', '--file', '-', '--label', 'step=fix'], {}, 'fix it')
+    expect(piped.stderr.split('\n')[2]).toBe("  One task's text goes on stdin, as -: vb tasks create prose --label step=fix -")
+    // That command makes the one task, with the file's text and the label.
+    const made = (await ok(['tasks', 'create', 'prose', '--label', 'step=fix', '-'], {}, '# fix the flaky test\n\nit fails one run in ten')).trim()
+    expect(await task(made)).toMatchObject({ text: '# fix the flaky test\n\nit fails one run in ten', labels: { step: 'fix' }, task: { state: 'ready' } })
     expect(await misused(['none', '--file', '-'], '{"text": "one task"}')).toBe('error: stdin holds no tasks. A plan is a JSON array of tasks: [{"key": "fix", "text": "…"}, {"text": "…", "needs": [{"key": "fix"}]}].')
     expect(await misused(['none', '--file', await planFile([])])).toMatch(/ holds no tasks\. A plan is a JSON array of tasks/)
     expect(await misused(['none', '--file', await planFile(['a task'])])).toMatch(/ holds no tasks\. A plan is a JSON array of tasks/)
     // What says one task's own text, labels, or needs goes in the file.
     expect(await misused(['none', 'a task of its own', '--file', plan])).toBe("error: Text is one task's: with --file, each task in the file has its own.")
-    for (const flag of [['--label', 'step=fix'], ['--needs', '812'], ['--for', 'fixer'], ['--claim'], ['--no-sync']])
-      expect(await misused(['none', '--file', plan, ...flag])).toBe(`error: ${flag[0]} is one task's: with --file, each task in the file has its own.`)
+    for (const [flag, key] of [[['--label', 'step=fix'], '"labels": {…}'], [['--needs', '812'], '"needs": […]'], [['--for', 'fixer'], '"for": "…"']] as const)
+      expect(await misused(['none', '--file', plan, ...flag])).toBe(`error: ${flag[0]} is one task's: with --file, set ${key} on each task in the file.`)
+    expect(await misused(['none', '--file', plan, '--claim'])).toBe("error: --claim is one task's: with --file, each task in the file has its own.")
     // The options' old names say what they are now, and make nothing.
     expect(await misused(['none', '--tasks-file', plan])).toBe('error: --tasks-file is --file now.')
     expect(await misused(['none', '--text-file', plan])).toBe('error: --text-file is gone from tasks create.')
@@ -159,6 +174,10 @@ describe('vb tasks create --file', () => {
     // Every key a task does take goes through.
     const whole = await planFile([{ key: 'fix', text: 'fix it', labels: { step: 'fix' }, needs: [], for: 'fixer', noSync: true, attachments: [] }, { text: 'review it', needs: [{ key: 'fix' }] }])
     expect(rows(await ok(['tasks', 'create', 'typos', '--file', whole])).map((row) => row.replace(/\s+/g, ' ').split(' ').slice(1, 2))).toEqual([['ready'], ['waiting']])
+    // --no-sync is each task's that doesn't set noSync itself.
+    const quiet = await planFile([{ text: 'fix it quietly' }, { text: 'announce it', noSync: false }])
+    const [quietFix, announce] = rows(await ok(['tasks', 'create', 'quiet', '--file', quiet, '--no-sync'])).map(idOf)
+    expect([(await task(quietFix!)).noSync, (await task(announce!)).noSync]).toEqual([true, false])
   }, 60_000)
 
   it("says what to do with a task's text the board won't take, and makes none of its batch", async () => {

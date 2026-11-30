@@ -57,9 +57,8 @@ export type ConformanceOptions = {
    * no grant names, a `viewer` (a person's email or ID whose team role is viewer), to check
    * that a role caps what grants give, and an `app` installed on the board's team (its slug or
    * client ID), which a local board has none of. Checks that grant to someone besides the project
-   * name the app when there's one, and the repository otherwise: Vercel's board takes no GitHub
-   * principal in a grant, so give it an app. None may be the run's own: it throws before it
-   * writes.
+   * name the app when there's one, and the repository otherwise. None may be the run's own: it
+   * throws before it writes.
    */
   principals?: { project?: string; repository?: string; viewer?: string; app?: string }
 }
@@ -201,7 +200,7 @@ const grantFor = (ctx: Context) => ({ principals: [projectFor(ctx)], can: { [`${
 
 /**
  * Whom the checks that grant to someone besides the project name: the app the run was given, or
- * else the repository, which a board that takes no GitHub principal in a grant refuses (Vercel's).
+ * else the repository, which a board that takes no GitHub principal in a grant refuses.
  */
 const granteeOf = (ctx: Context) =>
   ctx.principals.app !== null ? ({ kind: 'app', app: ctx.principals.app } as const) : ({ kind: 'github', repository: ctx.principals.repository } as const)
@@ -478,6 +477,26 @@ const CHECKS: Check[] = [
       same(reply.re, root.id, "the reply's re")
       const thread = await ctx.board.thread(root.id)
       check(thread.replies.some((m) => m.id === reply.id), `the thread's replies should include ${reply.id}`)
+    },
+  },
+  {
+    group: 'core',
+    name: 'posts a reply with its labels, so its message.posted event carries them',
+    run: async (ctx) => {
+      // A thread of its own, so the other checks' counts stay as they are.
+      const root = await post(ctx, 'conformance: a thread for a labeled reply')
+      const { cursor } = await ctx.board.poll({ channel: ctx.channel, label: ctx.labels })
+      const labels = { ...ctx.labels, reply: ctx.labels.conformance }
+      const labeled = await ctx.board.reply(root.id, { text: 'conformance: a labeled reply', labels, noSync: true })
+      ctx.posted.push(labeled.id)
+      same(labeled.labels.reply, labels.reply, "the labeled reply's label, as posted")
+      // The reply is in by now, so the page has every event of its post.
+      const page = await ctx.board.poll({ channel: ctx.channel, after: cursor })
+      const posted = page.events.find((event) => event.type === 'message.posted' && event.message?.id === labeled.id)
+      check(posted, `the events should include ${labeled.id} being posted`)
+      same(posted.message?.labels.reply, labels.reply, "the label on the labeled reply's message.posted")
+      const relabeled = page.events.filter((event) => event.type === 'labels.changed' && event.message?.id === labeled.id)
+      check(relabeled.length === 0, `a reply's labels should be written with it, not in ${relabeled.length} labels.changed after its message.posted`)
     },
   },
   {
@@ -2541,7 +2560,7 @@ export async function conformance(board: Board, options: ConformanceOptions = {}
         if (OPTIONAL.has(group) && error instanceof BoardError && error.status === 501) checks.push({ group, name, status: 'skipped', detail: `not kept here: ${error.message}` })
         // Vercel's API takes watchers only from a deployment: a run as anyone else can't check them.
         else if (group === 'watchers' && error instanceof BoardError && error.code === 'watchers_need_project') checks.push({ group, name, status: 'skipped', detail: 'only a deployment registers watchers here' })
-        // Vercel's API takes no GitHub or OIDC principal in a grant.
+        // A board that takes no GitHub or OIDC principal in a grant can't check what names one.
         else if (group === 'grants' && error instanceof BoardError && error.code === 'unsupported_principal') checks.push({ group, name, status: 'skipped', detail: 'this board takes no GitHub or OIDC principals in a grant' })
         else checks.push({ group, name, status: 'failed', detail: error instanceof Error ? error.message : String(error) })
       }

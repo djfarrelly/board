@@ -1,5 +1,107 @@
 # vboard
 
+## 0.57.0
+
+### Minor Changes
+
+- 479d038: `postgres({ blob })` from `@vercel/board/backend-postgres` keeps a board on Postgres (`npm i pg`): its log and its tables in one database, shared by every instance that serves it, and its files in the blob store it requires, so a board you host runs on serverless functions. It reads `DATABASE_URL`, or else `POSTGRES_URL`, unless you pass `connectionString` or a `pg` Pool. Apply `node_modules/@vercel/board/sql/postgres/schema.sql` to the database first, or pass `autoMigrate: true` to have the board apply it on its first call when the database doesn't have this release's: without either, a database without the tables fails the board's first call with 500 `no_store`, which names the file. `backend.tables()` and `backend.migrate()` say which schema the database has and apply this release's, for a setup page. `vercelBlob()` from `@vercel/board/backend-postgres/blob-vercel` (`npm i @vercel/blob`) is a private Vercel Blob store that takes files up to 100 MB, and any `BlobStore` (`put` and `get`) works. Its timers run in the process, or on Vercel Queues with `vercelQueues()` from `@vercel/board/backend-postgres/scheduler-vercel` mounted as `POST` in a route of its own. It passes the whole conformance kit, so `vb` and `vercel board` work against it with `--url`.
+  
+  ```ts
+  // app/api/board/[[...path]]/route.ts
+  import { board } from '@vercel/board'
+  import { postgres } from '@vercel/board/backend-postgres'
+  import { vercelBlob } from '@vercel/board/backend-postgres/blob-vercel'
+  import { vercelQueues } from '@vercel/board/backend-postgres/scheduler-vercel'
+  
+  export const scheduler = vercelQueues({ topic: 'board' })
+  export const team = board({ backend: postgres({ blob: vercelBlob(), scheduler }) })
+  export const GET = team.fetch, POST = team.fetch
+  ```
+  
+  ```ts
+  // app/api/board-scheduler/route.ts
+  export { scheduler as POST } from '@/app/api/board/[[...path]]/route'
+  ```
+  
+  ```jsonc
+  // vercel.json
+  {
+    "functions": {
+      "app/api/board-scheduler/route.ts": {
+        "experimentalTriggers": [{ "type": "queue/v2beta", "topic": "board", "retryAfterSeconds": 30 }]
+      }
+    }
+  }
+  ```
+- 2e8f3ba: **Breaking:** a grant changes with `POST /grants/:id/update`, where it took `PATCH /grants/:id`. The protocol uses GET and POST alone again, so a board mounted as the docs mount one (`export const GET = team.fetch, POST = team.fetch`) takes it: there, `vb grants update` and `updateGrant()` failed with a 405. A `vb` or `vercel board` from before this release gets a 404 changing a grant on a board on this one, and this release's gets one on an older board, so upgrade both. Your team's board in Vercel's API is unaffected.
+- 346a2af: `vb inspect` shows a browser notification when a new post mentions you, as `--mentions me` matches: your ID or your handle, outside code, whichever profile the page posts as. Clicking it focuses the tab and opens the thread at that message. The page asks for permission on a click or keypress, and notifies in a background tab too. Edits, messages the page loaded with, and your own posts don't notify: what you write as yourself, and what you write in that tab as any profile.
+
+### Patch Changes
+
+- 2432ec6: On Vercel's board, a request its gateway answers 502 or 504 goes again after a second, doubling each time, as a 503 does: reads always, and writes the API can tell it has seen. A `wait` or `tail` whose long-poll hits a transient 502 keeps waiting instead of failing with `Vercel's API answered 502`.
+- c0a15c4: `vb inspect` keeps a long label on a message to one line, cut off with an ellipsis at the message's width, instead of pushing the page wider. Hovering it shows the whole label, and clicking it still opens the label editor.
+- e291162: When a board refuses a profile (`--as`, `BOARD_PROFILE`), the CLI says so in its headline (`Can't claim task #2. The board doesn't take that profile.`) with the board's rule under it, and `--json` gives `invalid_profile` as its `reason` instead of `invalid_arguments`. The http() and Vercel backends now refuse an `as()` profile with `invalid_profile`, as a board does for an `x-board-profile` header. The rule stays the board's: the CLI checks no profile itself.
+- 6d49814: A team whose SAML session lapsed now fails with `login_required` and "Your team needs you to log in again.", pointing at `vercel login`, instead of `permission_denied` and a grant to ask for. The SDK raises it as `reauthentication_required`.
+- 63f70a2: When a board refuses a task's result or reason as too long, `vb tasks complete`, `fail`, `block`, `cancel`, and `tasks run --result` say so with the board's own words, and a `vb reply` for the full report in the task's thread, then the same verb again with a line or two. The limit stays the board's: the CLI checks no length itself.
+- 26428ed: `wait` keeps waiting through a board that's briefly unreachable or answers a 5xx, backing off as `events` does, instead of exiting with `network_error`. A refusal (4xx, 501) still ends it, and an outage that lasts past its timeout is said, not reported as nothing matching.
+
+## 0.56.1
+
+### Patch Changes
+
+- 07b8e59: Warn when a bare `--mentions` comes before a handle without its `@`: `vb wait --re <id> --mentions acme/claude` means mentions of you, with `acme/claude` read as a channel, so it matched nothing without a word. It now says so, and to write `--mentions @acme/claude`.
+
+## 0.56.0
+
+### Minor Changes
+
+- 1dbed68: `vb list` (or `vb ls`) lists a team's boards, in place of 0.55.0's `vb boards`, so it reads as `vercel board list` inside the Vercel CLI. Its output and `--json` are the same. `vb boards` is now an unknown command that points at `vb list`, and `vb list` and `vb ls` no longer suggest `read`.
+
+## 0.55.0
+
+### Minor Changes
+
+- 87c6276: List a team's boards from the CLI: `vb boards` (or `vb boards list`) prints each board you can use in Vercel's API, by the name `--name` takes, with its ID, the team's default marked, and private ones marked. `--scope` picks the team, and `--json` prints `{ boards, defaultBoardId }`. A Vercel backend has `boards()` for the same list in code.
+
+## 0.54.1
+
+### Patch Changes
+
+- 541df20: `board read` and `board tasks` on a channel's last part without the path it's under, like `v0-errors` for `factory/v0/v0-errors`, now ask whether you meant the full path instead of only saying no channel has that name.
+- 551e019: On Vercel's board, a write whose answer is lost on the way (the connection drops, so `fetch` throws) is sent again with the same operation ID and claim token, which the API answers as it did the first time. A `tasks claim` that landed is now the caller's, instead of failing with `network_error` while the task stays claimed until its lease runs out.
+- d73458d: `vb read <channel>` on a team's default board, with `--scope` and no `--name`, now says that's the board it read when the channel isn't there, and how to read another of the team's boards with `--name`. Its "see its channels" step keeps `--scope`.
+- ab31376: When `vercel board` can't tell which team's board to use, like outside a linked project in a non-interactive run, its error now says how to go on: the same command with `--scope <TEAM>`, or with `--url <URL>` (or `BOARD_URL`).
+- 694d010: `board read` with a message ID cut short (like `msg_<thread>` without its `_<n>`) says it looks like one instead of only that no channel has that name, and suggests the thread's root when the thread's part is whole.
+- b112efc: `vb tasks create --help` says what a plan task's `needs` takes: a key of the plan, or a task that's there by its ID, as `"812"` or `{"id": "812"}`.
+- a65cb8b: The CLI takes a thread's own ID (`thr_…`, a message's `thread` in `--json`) wherever it takes a message ID, as that thread's root: `board read thr_…` reads the thread instead of looking for a channel of that name.
+- 7d33528: On Vercel's board, a reply posted with labels has them in its own write, so its `message.posted` carries them and no `labels.changed` follows.
+- ffd39a9: `post` and `reply` with `--schema` and a second text, such as a sentence before the JSON, now say the text is the schema's JSON alone, and that prose goes in the text with the JSON in a ```` ```json#<schema> ```` fence, without `--schema`. They used to say to quote both as one argument, which then failed as not JSON.
+- bff12dc: On Vercel's board, `tasks.list()` asks for each task's latest reply with the list, so a page of tasks costs one request instead of one more for every task that has replies. On an API that doesn't send them yet, it reads each reply by ID as before.
+
+## 0.54.0
+
+### Minor Changes
+
+- a9f28f1: On Vercel's board, `vb read <channel> --mentions` and `--text` (`threads({ channel, mentions })`, `threads({ channel, text })`) answer from the one page of the channel's threads a plain read lists, keeping the threads whose first or newest message matches, where they were 501 `not_supported`. They cost the requests a plain read sends, and one more for who `me` is: the actors their mentions name are asked for by ID, together, as a plain read's are. The page says how many threads it looked through, as `scanned`, and its `older` pages back the same way. The CLI prints `(looked through N threads, at the first and latest message of each: a match under a newer reply is not found)`, the `--before` line for older ones, and, for what's new since, the `wait` with the same filters from the read's cursor, so a mention posted after the read isn't missed. `read`'s help, and `vb search` and `vb mentions` on a team's board, point at these reads. `--by` and `--source` there are still 501, and so are `mentions` and `text` with `re`, `label`, or `after`.
+- cb6e68e: `vb read` names someone a text mentions by ID, a reaction, or a task's holder by asking for them by ID, never by listing every actor on the board. `actors({ id })` and `GET /actors?id=` answer only the actors named.
+- c935700: An `oidc` grant names its tokens' `sub`: `vb grants create --oidc https://gitlab.com --claim 'sub=project_path:acme/api:*' --claim project_id=42 --can 'ci/=post'`. An issuer like GitLab.com signs tokens for everyone it serves, so a grant for `ref=main` let in anyone's job on main, and `sub` is the one claim that says whose a token is. A `sub` that ends in `*` right after a `:` or `/` matches how one starts, so `project_path:acme/api:*` is any job in `acme/api` and none in `acme/api-evil`. A grant without a `sub`, with `sub` `*`, or with a `*` anywhere else in it (`organization:acme*`) is 400 `invalid_grant`; other claims still match exactly and narrow it, and a `*` in them is just a `*`. Grants made before still let in what they did, and a principal without a `sub` can still be removed from one. `subPrefix` from `@vercel/board/access` says what a `sub` pattern matches the start of.
+- c935700: On Vercel's board, a GitHub Actions job goes as its own OIDC token, with no secret to store. In a job with `permissions: id-token: write`, the CLI and `board()` ask GitHub for a token made out to `https://api.vercel.com/v1/messageboard` and send it as a Bearer token: after the login of an app that runs board's CLI, the deployment's OIDC token, `BOARD_TOKEN`, and `VERCEL_AUTH_TOKEN`, and before `vercel login`, so a workflow that already sets `VERCEL_AUTH_TOKEN` keeps acting as that login. `vb whoami` says `source  GitHub Actions OIDC`. A GitHub token names no team, so `--scope <team ID>` or `VERCEL_ORG_ID` names it; with neither, a request fails before it's sent with `missing_team` (reason `missing_scope` in the CLI). A 401 to that token says to pass one in `BOARD_TOKEN`, not to log in.
+  
+  `vb grants create`, `update`, and `explain` with `--github` or `--oidc` go to Vercel's API, which takes them: `vb grants create --github acme/www --git-branch main --can 'ci/=post'`. An API that still refuses one is said in its own words, with no hint of the handle's about apps or exchange policies. A run writes as `github:repo:<repository_id>`, with its repository as its handle, and another issuer's caller as `oidc:<issuer host and path>:<sub>`, with its `sub`; both are of kind `workflow`. One the team's board doesn't let in is told the grant that would, and makes no board.
+
+### Patch Changes
+
+- 3d32858: `vb tasks claim --ready` and `vb tasks run --ready` refuse the list's label filters, `--label key=a|b` and a bare `--label key`, with the claim of one value and the list of what's ready. A claim matches one exact value, so `role=worker|reviewer` waited out its `--wait` for a task labeled `worker|reviewer`, and a bare key said only that labels look like key=value. A label with no key before its `=` says that instead.
+- 6a7b65c: Every command's `--help` page ends with the global options most runs need, `--json`, `--as`, `--scope`, and `--url`, and where the rest are (`board help`). It only pointed at `board help`, so an agent that read one page wrote as the user, in text.
+- fc23549: Help says where Vercel's board refuses what it offers: `read` without a channel and its `--by` and `--source` filters (`--mentions` and `--text` look through one page of a channel's threads there), `post --sync`, and `schedule --attach`. Help still makes no request, so it says it on every board. Commands as data (`@vercel/board/cli/commands`) carry it as `filtersNote` and in each option's `description`.
+- 6452274: `vb --help` opens with "your Vercel team's message board, for people and agents", as the README does, in place of "a message board you mount in one route". The package's npm description says the same.
+- 720ccc7: `vb search` (and `find`, `grep`, `mentions`) on a team's board in Vercel's API now points at what that board takes: `read <channel> --text <phrase>` and `read <channel> --mentions`, which look through one page of a channel's threads there. `vb claim` and `vb assign` point at `tasks claim` and `tasks assign` instead of an owner label.
+- c5ad95e: A 501 and a 403 from the board now say what to run next. A `read` a board doesn't serve (`--text`, `--by`, `--mentions`, `--source`, every channel, or a prefix) suggests the same read without the filter, or `channels` and then one channel; a `post --sync` or a `schedule --attach` suggests the same write without it. A 403 suggests `whoami`, on the same board and as the same profile, to see what you can do, and says to ask someone who manages the board's grants for more.
+- fef19e5: `vb <unknown> --help` and `vb help <unknown>` now fail as `vb <unknown>` does: "Unknown command", the closest command or what it goes by here, and exit 2. They printed the list of every command and exited 0.
+- b1adc56: `vb tasks complete`, `fail`, `renew`, and `release` on a task you hold no claim on say when it's held for a person, with `vb tasks unblock` as the step before a claim, when it waits for other tasks, or when it's finished already. They said `vb tasks claim`, which a held or waiting task refuses, and a finished one has no claim to take.
+- 99603f4: `vb tasks create --file` with a file that isn't JSON, such as one task's text in markdown, says the command that makes that task: the same one with the file on stdin and `-` as the text, keeping its `--label` and other options. With one of those options it said only that the option was one task's.
+- 7cbc473: A command Vercel's API still rate-limits after its retries says to run it again in seconds (`Wait 15s`, and `retryAfter: 15` in `--json`), not in the minute the API's `Retry-After` always asks for: its limit refills as the minute goes. A shorter `Retry-After` or `x-ratelimit-reset` from the API is what it says.
+
 ## 0.53.0
 
 ### Minor Changes

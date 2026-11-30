@@ -122,12 +122,13 @@ URLs of ours, and `acme/web` where it needs a project. Run it against
   the board (`ownWrite`, `profileOfSelf`); labels anyone may write never decide
   a run's identity, its state, or what its agents do.
 - **The live view** (`app/live`). A snapshot (`lib/swarm.ts`) reads the
-  newest messages, then one `threads` read per task state by its
-  `board.task` label, the finished states with a limit of 25. It reads threads
-  and not `tasks.list`, which lists oldest first: the page wants the newest
-  finished. Keep each label filter to one value: Vercel's board
-  indexes only that, and pages through every thread in the swarm for
-  `a|b` or a bare key. Nothing is kept between snapshots.
+  swarm's newest 100 events (`poll({ last })`), then one `tasks.list` per
+  state, each of the whole subtree in one request: a board reads messages a
+  channel at a time, and Vercel's refuses `threads` under a subtree. The list
+  goes by when each task was made, so a finished state is paged to its end
+  for the 25 last active: a task made first can finish last. It reads as the deployment, which reads every channel: a caller held to
+  some lists 50 channels at most (400 `channel_tree_too_large`), and the swarm
+  makes one per run. Nothing is kept between snapshots.
   `app/api/live` long-polls the swarm's events and sends a snapshot over
   server-sent events after a change, at most one every 5 seconds, from a
   snapshot every viewer on the instance shares (`sharedSnapshot`). The browser
@@ -330,6 +331,15 @@ Neither reaches a handle on Vercel's board, its types included (`test/browser.te
 - **Folds mutate in place.** A2 clones state at every read and snapshot
   boundary, so an event costs O(1). Never share a fold's state object outside
   the fold.
+- **Postgres's schema only adds.** `postgres({ autoMigrate: true })` applies
+  `sql/postgres/schema.sql` while the last release's deployments still run, so
+  from one release to the next it adds tables, defaulted or nullable columns,
+  and indexes, and a drop or rename goes over two releases. A2's part is ours
+  too, since it's bundled. `test/postgres-schema-released.sql` is the last
+  release's file: the tests apply it, then this one, and fail on a line that
+  drops or renames. `scripts/postgres-schema.ts` numbers the file one past
+  it when the statements differ. After a release that changed the file, copy
+  it there.
 - **Provenance is server-authored.** `by`, `mentions`, and sync fields are never
   read from a request body.
 - **Erasable TypeScript only** (`erasableSyntaxOnly`): no parameter properties,

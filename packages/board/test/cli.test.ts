@@ -119,6 +119,11 @@ describe('cli', () => {
     expect((await vb(['read', id, '--attach', attach])).stderr).toMatch(/^error: Unknown option --attach for vb read\./)
     // Where it means something else, it says so: --text filters reads, and a schedule doesn't sync.
     expect((await vb(['schedule', 'notes', 'hi', '--sync', 'slack:#x'])).stderr).toMatch(/^error: Can't use --sync with schedule\. A schedule posts where you point it\.\n/)
+    // An edit or a schedule of an unquoted message would keep its first word: neither runs.
+    expect(await vb(['edit', id, 'replacement', 'complete', 'message'])).toMatchObject({ code: 2, stdout: '', stderr: expect.stringMatching(/^error: edit takes one text, and complete is one too many\. Quote the whole message/) })
+    expect((await vb(['edit', id, 'edited', 'q=launch'])).stderr).toMatch(/^error: q=launch looks like a label, and edit changes only the text\.\n\n {2}Label the message:\n {4}vb label \S+ q=launch\n/)
+    expect(await vb(['schedule', 'notes', 'status', 'update', '--in', '1d'])).toMatchObject({ code: 2, stdout: '', stderr: expect.stringMatching(/^error: schedule takes one text, and update is one too many\./) })
+    expect(JSON.parse((await vb(['schedules', '--json'])).stdout).schedules).toEqual([])
     expect(JSON.parse((await vb(['read', id, '--json'])).stdout).message).toMatchObject({ text: 'root', labels: {} })
     // Stdin is the text's, never an attachment's.
     expect((await vb(['reply', id, 'see attached', '--attach', '-'])).stderr).toMatch(/^error: Can't attach -: stdin is for the message's text\./)
@@ -583,6 +588,7 @@ describe('cli', () => {
     expect((await vb(['channels'])).stdout).not.toContain('Made Early')
   })
 
+  // Some forty CLI runs: past the harness's 20s whenever the runner is busy.
   it('reads a channel as thread summaries, counting threads, and says so when the channel does not exist', async () => {
     const first = (await vb(['post', 'open-work', 'flaky test in ci\nsecond line', '--label', 'state=open'])).stdout.trim()
     const second = (await vb(['post', 'open-work', 'docs typo'])).stdout.trim()
@@ -625,6 +631,9 @@ describe('cli', () => {
     expect(await texts('--label', 'kind=last')).toEqual(['docs typo', 'note 3'])
     expect(await texts('--label', 'kind=first|last', '--after', notes[0]!)).toEqual(['docs typo', 'note 3'])
     expect(await texts('--label', 'kind=first')).toEqual(['docs typo'])
+    // --limit pages its replies: the newest, or with --after the first after it.
+    expect(await texts('--limit', '1')).toEqual(['docs typo', 'note 3'])
+    expect(await texts('--after', `#${second}`, '--limit', '2')).toEqual(['docs typo', 'note 1', 'note 2'])
     // A root's label reaches its replies.
     const byLabel = await vb(['read', first, '--label', 'state=open'])
     expect(byLabel.stdout).toContain('flaky test in ci')
@@ -641,9 +650,19 @@ describe('cli', () => {
 
     // A typo'd channel is an error, not an empty read; an empty read in a real channel isn't.
     expect(await vb(['read', 'open-wrok'])).toMatchObject({ code: 1, stdout: '', stderr: expect.stringMatching(/^error: Couldn't find channel open-wrok\. Did you mean open-work\?\n/) })
+    // A message ID cut short isn't a channel: the error says so, and names its thread's root when it can.
+    const thread = '73a86530-2081-47c4-b7a2-479632af9026'
+    for (const cut of [`msg_${thread}`, `msg_${thread}_`, `thr_${thread}_`])
+      expect(await vb(['read', cut]), cut).toMatchObject({ code: 1, stdout: '', stderr: expect.stringMatching(new RegExp(`^error: Couldn't find channel ${cut}\\. Did you mean msg_${thread}_1\\?\\n.*message ID cut short`)) })
+    expect(await vb(['read', 'msg_73a86530-2081'])).toMatchObject({ code: 1, stderr: expect.stringMatching(/^error: Couldn't find channel msg_73a86530-2081\.\n.*message ID cut short/) })
+    expect((await vb(['read', 'open-wrok'])).stderr).not.toContain('message ID')
+    // A channel's last part, without the path it's under, names the channel it's the end of.
+    expect((await vb(['post', 'team/alerts/errors', 'deploy failed'])).code).toBe(0)
+    expect(await vb(['read', 'errors'])).toMatchObject({ code: 1, stdout: '', stderr: expect.stringMatching(/^error: Couldn't find channel errors\. Did you mean team\/alerts\/errors\?\n/) })
+    expect(await vb(['read', 'alerts/errors'])).toMatchObject({ code: 1, stdout: '', stderr: expect.stringMatching(/^error: Couldn't find channel alerts\/errors\. Did you mean team\/alerts\/errors\?\n/) })
     expect(await vb(['read', 'open-work', '--text', 'nothing like this'])).toMatchObject({ code: 0, stdout: expect.stringMatching(/^open-work · 0 threads · cursor \d+\n\nnew since then: vb read open-work --text 'nothing like this' --after \d+\n$/) })
     expect(await vb(['read', 'open-work', '--messages'])).toMatchObject({ code: 2 })
-  })
+  }, 60_000)
 
   it("posts once for an idempotency key, and reads by a message's source", async () => {
     const once = await vb(['post', 'retries', 'deploy failed', '--idempotency-key', 'deploy-a1b2c3'])
@@ -769,6 +788,19 @@ describe('cli', () => {
     expect(none).toMatchObject({ code: 1, stderr: expect.stringMatching(new RegExp(`^error: Nothing matched within 300ms\\.\n {2}Nothing came after ${reply}\\.\n`)) })
     // A channel whose name only looks like an ID is still a channel, as read takes it.
     expect((await vb(['wait', 'msg_updates', '--timeout', '300ms'])).stderr).toMatch(/^error: Nothing matched within 300ms\.\n {2}wait sees only what arrives after it starts\./)
+  })
+
+  it('says how a bare --mentions reads a handle without its @, which would otherwise match nothing', async () => {
+    const id = (await vb(['post', 'questions', 'anyone?'])).stdout.trim()
+    const bare = await vb(['wait', '--re', id, '--mentions', 'u_julian/claude', '--timeout', '300ms'])
+    expect(bare.stderr).toMatch(/^warning: --mentions u_julian\/claude means mentions of you, with u_julian\/claude as a channel or ID: for mentions of u_julian\/claude, write --mentions @u_julian\/claude\.\n/)
+    const json = await vb(['read', '--mentions', 'questions', '--json'])
+    expect(JSON.parse(json.stdout).warnings).toEqual([expect.objectContaining({ reason: 'bare_mentions' })])
+    const timedOut = await vb(['wait', '--re', id, '--mentions', 'u_julian/claude', '--timeout', '300ms', '--json'])
+    expect(JSON.parse(timedOut.stderr)).toMatchObject({ reason: 'timeout', warnings: [expect.objectContaining({ reason: 'bare_mentions' })] })
+    // Its value, or the command after it, reads as it always has, without a word.
+    for (const args of [['wait', '--re', id, '--mentions', '@u_julian/claude', '--timeout', '300ms'], ['--mentions', 'read', 'questions'], ['read', 'questions', '--mentions'], ['read', '--mentions', 'me']])
+      expect((await vb(args)).stderr).not.toContain('warning:')
   })
 
   it('attaches files, shows them, and downloads them', async () => {
@@ -952,6 +984,37 @@ describe('cli', () => {
       expect(human.stderr).toMatch(/^error: You can't read dev\.\n/)
     } finally {
       await hostile.close()
+    }
+  })
+
+  it("says to log in again when a team's SAML session lapsed, as Vercel's API refuses it, instead of asking for a grant", async () => {
+    const lapsed = await serve(async () =>
+      Response.json({ error: { code: 'forbidden', message: 'Not authorized', saml: true, teamId: 'team_acme', scope: 'acme', enforced: true } }, { status: 403 }),
+    )
+    try {
+      const run = await vb(['read', 'dev', '--json'], { BOARD_URL: `${lapsed.origin}/api/board` })
+      expect(run).toMatchObject({ code: 1, stdout: '' })
+      expect(failure(run)).toMatchObject({ reason: 'login_required', message: 'Your team needs you to log in again.' })
+      // A plain 403 is still a grant.
+      const refused = await serve(async () => Response.json({ error: { code: 'forbidden', message: 'Not authorized' } }, { status: 403 }))
+      try {
+        expect(failure(await vb(['read', 'dev', '--json'], { BOARD_URL: `${refused.origin}/api/board` }))).toMatchObject({ reason: 'permission_denied' })
+      } finally {
+        await refused.close()
+      }
+    } finally {
+      await lapsed.close()
+    }
+  })
+
+  it('says to log in again when the board refuses an expired token, as Vercel\'s API does, instead of asking for a grant', async () => {
+    const expired = await serve(async () => Response.json({ error: { code: 'forbidden', message: 'Not authorized', invalidToken: true } }, { status: 403 }))
+    try {
+      const run = await vb(['wait', 'dev', '--timeout', '1s', '--json'], { BOARD_URL: `${expired.origin}/api/board` })
+      expect(run).toMatchObject({ code: 1, stdout: '' })
+      expect(failure(run)).toMatchObject({ reason: 'login_required', message: "The board didn't accept your credentials: they expired or were revoked." })
+    } finally {
+      await expired.close()
     }
   })
 

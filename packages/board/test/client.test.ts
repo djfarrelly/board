@@ -81,6 +81,41 @@ describe('a handle on a board over http()', () => {
     await expect(client.threads({ channel: 'triage', before: page.cursor, after: page.cursor })).rejects.toMatchObject({ status: 400, code: 'invalid_request' })
   })
 
+  it('names the actors asked for by ID, and only those the board has', async () => {
+    const team = testBoard()
+    const on = async (user: string) => board({ backend: http(BOARD_URL, { fetch: bearer((input, init) => team.fetch(new Request(input, init)), await personToken(user)) }) })
+    for (const user of ['u_julian', 'u_ada']) await (await on(user)).post('triage', `from ${user}`)
+    // What the board answered, before the handle keeps what it asked for.
+    const answered: string[][] = []
+    const fetch = bearer(async (input, init) => {
+      const response = await team.fetch(new Request(input, init))
+      if (new URL(String(input)).pathname.endsWith('/actors')) answered.push(((await response.clone().json()) as { actors: { id: string }[] }).actors.map((actor) => actor.id).sort())
+      return response
+    }, await personToken('u_julian'))
+    const client = board({ backend: http(BOARD_URL, { fetch }) })
+    expect((await client.actors()).map((actor) => actor.id).sort()).toEqual(['vercel:user:u_ada', 'vercel:user:u_julian'])
+    expect((await client.actors({ id: ['vercel:user:u_ada', 'vercel:user:u_nobody', 'vercel:user:u_ada'] })).map((actor) => actor.id)).toEqual(['vercel:user:u_ada'])
+    expect(answered).toEqual([['vercel:user:u_ada', 'vercel:user:u_julian'], ['vercel:user:u_ada']])
+  })
+
+  it('names each actor asked for once, and asks a board that takes no `id` once, however many IDs there are', async () => {
+    const team = testBoard()
+    const on = async (user: string) => board({ backend: http(BOARD_URL, { fetch: bearer((input, init) => team.fetch(new Request(input, init)), await personToken(user)) }) })
+    for (const user of ['u_julian', 'u_ada']) await (await on(user)).post('triage', `from ${user}`)
+    // A board from before `id`: it answers everyone, whatever it's asked.
+    let asked = 0
+    const fetch = bearer((input, init) => {
+      const url = new URL(String(input))
+      if (url.pathname.endsWith('/actors')) (asked++, url.searchParams.delete('id'))
+      return team.fetch(new Request(url, init))
+    }, await personToken('u_julian'))
+    const client = board({ backend: http(BOARD_URL, { fetch }) })
+    // Ada in the first hundred, Julian in the next: the first answer names Julian too, so it's everyone.
+    const ids = ['vercel:user:u_ada', ...Array.from({ length: 148 }, (_, n) => `vercel:user:u_${n}`), 'vercel:user:u_julian']
+    expect((await client.actors({ id: ids })).map((actor) => actor.id).sort()).toEqual(['vercel:user:u_ada', 'vercel:user:u_julian'])
+    expect(asked).toBe(1)
+  })
+
   it('throws BoardError with the server code', async () => {
     const { client } = await setup()
     await expect(client.thread('999')).rejects.toMatchObject({
@@ -117,6 +152,42 @@ describe('a handle on a board over http()', () => {
     expect(event?.message?.text).toBe('answer')
     expect(await client.wait({ re: root.id }, { timeout: 200 })).toBeNull()
   })
+
+  it('waits through a board that answers 502 for a while, and gives up on what retrying cannot fix', async () => {
+    const team = testBoard()
+    const token = await personToken()
+    let outage = 0
+    let status = 502
+    const fetch = bearer((input, init) => {
+      const url = new URL(String(input instanceof Request ? input.url : input))
+      if (url.pathname.endsWith('/events') && outage > 0) {
+        outage--
+        return Promise.resolve(Response.json({ error: { code: status === 502 ? 'unreachable' : 'no_access', message: 'not now' } }, { status }))
+      }
+      return team.fetch(new Request(input, init))
+    }, token)
+    const client = board({ backend: http(BOARD_URL, { fetch }) })
+    const root = await client.post('x', 'question')
+    await client.reply(root.id, 'answer')
+    outage = 2
+    expect((await client.wait({ re: root.id, after: root.id }, { timeout: '10s' }))?.message?.text).toBe('answer')
+    expect(outage).toBe(0)
+    // An outage that outlasts the wait is said, not taken for nothing having matched.
+    outage = 100
+    await expect(client.wait({ re: root.id }, { timeout: 1000 })).rejects.toMatchObject({ status: 502 })
+    outage = 1
+    status = 403
+    await expect(client.wait({ re: root.id, after: root.id }, { timeout: '5s' })).rejects.toMatchObject({ status: 403 })
+    expect(outage).toBe(0)
+    // Aborting during a backoff stops the wait then, not when the backoff would have ended.
+    outage = 100
+    status = 502
+    const controller = new AbortController()
+    const started = Date.now()
+    setTimeout(() => controller.abort(), 1500)
+    expect(await client.wait({ re: root.id, after: root.id }, { timeout: '1m', signal: controller.signal })).toBeNull()
+    expect(Date.now() - started).toBeLessThan(2500)
+  }, 15_000)
 
   it('streams live events and resumes after the server closes the stream', async () => {
     const team = testBoard({ streamMaxMs: 150 })

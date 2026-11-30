@@ -44,7 +44,23 @@ describe("vb tasks, with the claim it keeps", () => {
     expect(await ok(['tasks', 'complete', id, 'migrated'], mine)).toBe(`completed ${id}\n`)
     // Settled, the claim is over, and so is its file.
     expect(await claimOn(id)).toEqual([])
-    expect((await vb(['tasks', 'release', id], mine)).stderr).toBe(`error: You hold no claim on task #${id} as migrator.\n\n  Claim it:\n    vb tasks claim ${id}\n`)
+    expect((await vb(['tasks', 'release', id], mine)).stderr).toBe(`error: You hold no claim on task #${id} as migrator. It's completed already.\n\n  See where it stands:\n    vb read ${id}\n`)
+  }, 60_000)
+
+  it("says a profile the board won't take is the problem, with the board's rule under it and invalid_profile to branch on", async () => {
+    const id = await create('profile', 'a long name')
+    const long = 'a'.repeat(33)
+    expect(await vb(['tasks', 'claim', id, '--as', long])).toMatchObject({
+      code: 2,
+      stdout: '',
+      stderr: `error: Can't claim task #${id}. The board doesn't take that profile.\n  as: ${long}: profiles start with a letter and use up to 32 letters, numbers, and hyphens\n`,
+    })
+    expect(failure(await vb(['tasks', 'claim', id, '--as', long, '--json']))).toMatchObject({
+      reason: 'invalid_profile',
+      message: `Can't claim task #${id}. The board doesn't take that profile.`,
+      data: { error: { code: 'invalid_profile', status: 400 } },
+    })
+    expect(await state(id)).toBe('ready')
   }, 60_000)
 
   it('forgets a claim the board says is lost, and says how to take the task again', async () => {
@@ -87,6 +103,12 @@ describe("vb tasks, with the claim it keeps", () => {
     expect(JSON.parse(await ok(['tasks', 'reopen', id, '--json']))).toMatchObject({ outcome: 'unchanged', task: { task: { state: 'ready' } } })
 
     await ok(['tasks', 'claim', id])
+    // An option another task verb takes is refused, not dropped: --file is a plan's, for tasks create.
+    const filed = await vb(['tasks', 'complete', id, '--file', 'result.txt'])
+    expect(filed).toMatchObject({ code: 2, stdout: '' })
+    expect(filed.stderr.split('\n')[0]).toBe('error: Unknown option --file for vb tasks complete.')
+    expect((await vb(['tasks', 'fail', id, 'flaky', '--label', 'step=fix'])).stderr.split('\n')[0]).toBe('error: Unknown option --label for vb tasks fail.')
+    expect(await state(id)).toBe('claimed')
     expect(JSON.parse(await ok(['tasks', 'complete', id, 'green on the third run', '--json']))).toMatchObject({ outcome: 'completed', task: { task: { state: 'completed', result: 'green on the third run' } } })
     const finished = await vb(['tasks', 'claim', id])
     expect(finished.stderr).toMatch(new RegExp(`^error: Can't claim task #${id}\\. It's finished\\.\\n  [^\\n]+\\n\\n  See how it ended:\\n    vb read ${id}\\n$`))
@@ -103,6 +125,12 @@ describe("vb tasks, with the claim it keeps", () => {
 
     const blocked = await vb(['tasks', 'claim', id], await bo())
     expect(blocked.stderr).toMatch(new RegExp(`^error: Can't claim task #${id}\\. It's held for a person\\.\\n  [^\\n]+\\n\\n  See what it's held for:\\n    vb read ${id}\\n  Or, as its owner, lift the hold:\\n    vb tasks unblock ${id}\\n$`))
+    // Completing it without a claim says the hold comes first, as a claim would be refused.
+    expect(await vb(['tasks', 'complete', id, 'deployed'])).toEqual({
+      code: 1,
+      stdout: '',
+      stderr: `error: You hold no claim on task #${id} as yourself. It's held for a person: claim it once the hold lifts.\n\n  As its owner, lift the hold, then claim it:\n    vb tasks unblock ${id}\n  See where it stands:\n    vb read ${id}\n`,
+    })
     expect(await ok(['tasks', 'unblock', id])).toBe(`unblocked ${id}\n`)
     expect(await ok(['tasks', 'unblock', id])).toBe(`${id} wasn't blocked\n`)
 
@@ -112,6 +140,17 @@ describe("vb tasks, with the claim it keeps", () => {
     await ok(['tasks', 'claim', id], await bo())
     const held = await vb(['tasks', 'block', id, 'wait'])
     expect(held).toMatchObject({ code: 1, stderr: expect.stringMatching(new RegExp(`^error: Can't block task #${id}\\. Someone holds it\\.\\n`)) })
+    // One that waits for a task says so, as a claim of it would be refused until that completes.
+    const after = await create('holds', 'smoke test prod', ['--needs', id])
+    expect(await vb(['tasks', 'complete', after, 'passed'])).toEqual({
+      code: 1,
+      stdout: '',
+      stderr: `error: You hold no claim on task #${after} as yourself. It waits for what it needs (#${id}): claim it once those complete.\n\n  See what it waits for:\n    vb read ${after}\n`,
+    })
+    expect(failure(await vb(['tasks', 'claim', after, '--json'])).reason).toBe('task_waiting')
+    // Once it's finished, there's no claim to take.
+    await ok(['tasks', 'complete', id, 'deployed'], await bo())
+    expect(failure(await vb(['tasks', 'complete', id, 'deployed', '--json']))).toMatchObject({ reason: 'claim_not_held', message: `You hold no claim on task #${id} as yourself. It's completed already.`, next: [{ argv: ['vb', 'read', id] }] })
     expect(await vb(['tasks', 'block', id])).toMatchObject({ code: 2, stderr: expect.stringMatching(/^error: Missing what you need from a person, in a line\.\n/) })
   }, 60_000)
 

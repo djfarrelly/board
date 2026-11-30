@@ -4,7 +4,7 @@ import { basename } from 'node:path'
 import { parseArgs } from 'node:util'
 import { CHANNELS_LIMIT_MAX, GRANT_BATCH_MAX, THREADS_LIMIT_DEFAULT, THREADS_LIMIT_MAX, type GrantInput, type Me, type MessageView } from '../api/routes.ts'
 import { everyChannel } from '../client/channels.ts'
-import { withMentions } from '../api/tail.ts'
+import { mentionValue, withMentions } from '../api/tail.ts'
 import { BoardError, type ClaimedTask, type Filters, type ProfileOption, type TaskInBatch, type Written } from '../client/client.ts'
 import type { Mentioned } from '../contract/mentions.ts'
 import { createTasksInChunks, TasksInChunksError } from '../client/chunks.ts'
@@ -13,8 +13,9 @@ import { http } from '../backend-http/index.ts'
 import { credentialed, credentialSource, handProgram, handTeam, vercel } from '../backend-vercel/index.ts'
 import { board as boardAt, type Board } from '../server/index.ts'
 import { isBoardName } from '../server/board.ts'
-import { isApiMessageId } from '../server/backend-vercel.ts'
+import { apiThreadRoot, isApiMessageId } from '../server/backend-vercel.ts'
 import { normalizeEmoji } from '../contract/emoji.ts'
+import { typeOf } from '../contract/files.ts'
 import { ATTACHMENTS_PER_MESSAGE_MAX, DIRECT_UPLOAD_BYTES_MAX, MESSAGE_TEXT_MAX, type Attachment, AttachmentId } from '../contract/schemas.ts'
 import { VERSION } from '../version.ts'
 import { conformance } from '../conformance/index.ts'
@@ -28,7 +29,7 @@ import { runCommand } from './run.ts'
 import { AGENTS, allowRules, cliOf, disallow, installedHook, tilde, uninstallHook, type HookAgent } from './hooks.ts'
 import { commands, filters as filterOptions, globalOptions, options, type CliCommand } from './commands.ts'
 import { commandHelp, commandPath, rootHelp } from './help.ts'
-import { closest, commandLine, exitCode, failureDocument, formatFailure, type Failure, type Recovery, type Warning } from './failure.ts'
+import { closest, closestChannel, commandLine, exitCode, failureDocument, formatFailure, type Failure, type Recovery, type Warning } from './failure.ts'
 
 /** A failure this run says in its own words: what a command throws to stop with it. */
 export class Failed extends Error {
@@ -59,9 +60,17 @@ function rerun(...extra: string[]): string[] {
   return [...cli(), ...(at === -1 ? [...typed, ...extra] : [...typed.slice(0, at), ...extra, ...typed.slice(at)])]
 }
 
-/** A command line without `options` and their values. */
+/** A command line without `options` and their values: a bare `--mentions` has none, so what follows it stays. */
 const without = (argv: string[], ...options: string[]): string[] =>
-  argv.filter((arg, at) => !options.some((option) => arg === option || argv[at - 1] === option || arg.startsWith(`${option}=`)))
+  argv.filter(
+    (arg, at) =>
+      !options.some(
+        (option) =>
+          arg === option ||
+          arg.startsWith(`${option}=`) ||
+          (argv[at - 1] === option && !((OPTIONS as Record<string, { optionalValue?: true }>)[option.slice(2)]?.optionalValue && arg.startsWith('-'))),
+      ),
+  )
 
 /**
  * This run's command line without `options`, with `extra` in their place: both before any `--`,
@@ -236,18 +245,29 @@ let current: { command: string | undefined; args: string[] } = { command: undefi
 let typed: string[] = []
 /** What this run's writes had to say, for its JSON result. */
 let warnings: Warning[] = []
+/** The word a bare `--mentions` came before, when it isn't the command: a warning says how it reads. */
+let bareMentions: string | undefined
 /** The board this run reached by its URL, for a failure to name. */
 let reached: string | null = null
+/** The task `tasks run` holds, once it's claimed one: with --ready, the command line names only its channel. */
+let runTask: string | undefined
+/** The team whose default board this run reached, nothing naming one of its boards: `--scope`'s, or the one the environment finds. */
+let teamDefault: { team: string | undefined } | null = null
 /** Where the credential this run sent came from, as `whoami` says it, for a refusal to say which to replace. */
 let sent: () => string | null = () => null
 /** How long the message text this run sends is, for a backend's refusal of it to say what to do instead. */
 let sentLength = 0
 
-/** The help `words` ask for: a command's page when they name one (`read`, `sources read`), or else every command. */
+/**
+ * The help `words` ask for: a command's page when they name one (`read`, `sources read`), or with
+ * none, every command. A word that names no command is unknown, as it is without `--help`.
+ */
 function help(words: readonly string[] = []): string {
   const own = Object.values(app.commands).map((command) => command.spec)
   const path = commandPath(words, [...commands, ...own])
-  return path ? commandHelp(app.name, path) : rootHelp({ name: app.name, commands: own }, VERSION)
+  if (path) return commandHelp(app.name, path)
+  if (words[0] !== undefined && words[0] !== 'help') throw unknownCommand(words[0])
+  return rootHelp({ name: app.name, commands: own }, VERSION)
 }
 
 /** How messages name this CLI: `vb` for the standalone one, as they always have, or the app's own name. */
@@ -255,6 +275,19 @@ const named = () => (app.name === 'board' ? 'vb' : app.name)
 
 /** The commands that take their text as an argument, where text that starts with `-` goes after `--`. */
 const TEXT = new Set(['post', 'reply', 'edit', 'schedule'])
+
+/**
+ * The word a bare `--mentions` came before, when it isn't the command: `--mentions ada` means
+ * mentions of you, with `ada` a channel or ID, since only `me` or a word with an `@` is its value.
+ */
+function bareMentionsWord(argv: string[], word: string | undefined): string | undefined {
+  const end = argv.includes('--') ? argv.indexOf('--') : argv.length
+  for (let at = 0; at < end - 1; at++) {
+    const next = argv[at + 1]!
+    if (argv[at] === '--mentions' && !mentionValue(next) && !next.startsWith('-') && canonical(next) !== word) return next
+  }
+  return undefined
+}
 
 /** Parses `argv` for this run, or throws what's wrong with it. */
 function parse(argv: string[]) {
@@ -271,6 +304,7 @@ function parse(argv: string[]) {
     )
     flags = parsed.values
     positionals = parsed.positionals.map((arg) => (arg.startsWith(MARK) ? arg.slice(MARK.length) : arg))
+    bareMentions = bareMentionsWord(argv, word)
   } catch (error) {
     throw parseFailure(error as Error & { code?: string }, argv, word)
   }
@@ -278,6 +312,16 @@ function parse(argv: string[]) {
   const known = specOf(word) && new Set(optionsOf(word))
   const foreign = known && ordered.find((option) => !known.has(option.name))
   if (foreign) throw foreignOption(foreign.name, word!)
+  // And one only another task verb takes (`tasks complete --file`, a plan's for `tasks create`), which
+  // that verb would drop. grants says itself where each of its subcommands' options goes.
+  const sub = word === 'tasks' ? subcommandOf(word) : undefined
+  const theirs = sub && new Set([...sub.options, ...(sub.filters ? filterOptions : []), ...globalOptions].map((option) => option.name))
+  const elsewhere = theirs && ordered.find((option) => !theirs.has(option.name))
+  if (elsewhere)
+    throw usage(`Unknown option --${elsewhere.name} for ${named()} ${word} ${sub.name}.`, {
+      reason: 'unknown_option',
+      next: [{ instruction: 'See all options', argv: [...cli(), word!, sub.name, '--help'] }],
+    })
   // What was found is what runs. A command's own reading of an option can leave another word first
   // (`--claim delete tasks`: a value until `tasks` is found, none after), and whoever screened the
   // command, as vb() does for the ones it refuses, screened the one found.
@@ -366,6 +410,14 @@ function parseFailure(error: Error & { code?: string }, argv: string[], word: st
 const specOf = (word: string | undefined): CliCommand | undefined =>
   word === undefined ? undefined : [...commands, ...Object.values(app.commands).map((own) => own.spec)].find((known) => known.name === word)
 
+/** The subcommand of `word`'s command this run names, right after the command, by its name or an alias. */
+function subcommandOf(word: string | undefined): CliCommand | undefined {
+  const command = specOf(word)
+  if (!command?.subcommands || command.argumentsBeforeSubcommand) return undefined
+  const named = positionals[1]
+  return command.subcommands.find((sub) => sub.name === named || (sub.aliases ?? []).includes(named ?? ''))
+}
+
 function optionsOf(word: string | undefined): string[] {
   const command = specOf(word)
   const own = command ? [command, ...(command.subcommands ?? [])].flatMap((c) => [...c.options, ...(c.filters ? filterOptions : [])]) : []
@@ -432,7 +484,8 @@ function messageId(value: string | undefined, what = 'message ID'): string {
   const id = value?.replace(/^#/, '') ?? ''
   if (value === undefined) throw usage(`Missing the ${what}.`, { reason: 'missing_arguments' })
   if (!/^[^\s/]+$/.test(id)) throw usage(`${value} isn't a ${what}.`)
-  return id
+  // A thread's own ID, as a message's `thread` gives it, names its root.
+  return apiThreadRoot(id) ?? id
 }
 
 /** Characters that change how a name reads without showing: invisible formatting (bidi overrides, zero-width), and line and paragraph separators. */
@@ -449,8 +502,18 @@ const exists = (path: string) =>
 const tooLarge = (path: string) =>
   new Failed({ class: 'limit', reason: 'payload_too_large', message: `Can't attach ${path}. It's over ${DIRECT_UPLOAD_BYTES_MAX / 1024 / 1024} MB, the most an attachment can be.` })
 
-/** Whether an ID goes in and out bare: a number, or one Vercel's API hands out (`msg_…`), a message even where a channel has its name. */
-const bareId = (value: string) => /^\d+$/.test(value) || isApiMessageId(value)
+/** Whether an ID goes in and out bare: a number, or one Vercel's API hands out (`msg_…`, or a thread's `thr_…`), a message even where a channel has its name. */
+const bareId = (value: string) => /^\d+$/.test(value) || isApiMessageId(value) || apiThreadRoot(value) !== null
+
+/**
+ * What a value that starts like Vercel's message or thread ID but isn't a whole one (a copy cut short) would be
+ * whole: its thread's root, when the thread's part is all there, or only that it's cut short.
+ */
+const partialApiId = (value: string): { root: string | null } | null => {
+  if (!/^(?:msg|thr)_[0-9a-f-]/.test(value) || bareId(value)) return null
+  const thread = /^(?:msg|thr)_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})_?$/.exec(value)
+  return { root: thread ? `msg_${thread[1]}_1` : null }
+}
 
 /** Whether an argument names a message rather than a channel: `#<id>`, or an ID that goes bare. */
 const isMessageRef = (value: string) => /^#[^\s/]+$/.test(value) || bareId(value)
@@ -506,16 +569,27 @@ function labelPairs(
 }
 
 /**
- * A post or reply takes one text. What follows it was meant to be part of the message, or a label,
+ * A post, reply, edit, or schedule takes one text. What follows it was meant to be part of the message, or a label,
  * and would be dropped without a word: say so, and how each is written.
  */
 function oneText(command: string, target: string, extra: string[]) {
   const [first] = extra
   if (first === undefined) return
-  if (/^[\w.-]+=/.test(first))
+  if (/^[\w.-]+=/.test(first)) {
+    // An edit changes the text alone: a message's labels are `label`'s.
+    if (command === 'edit')
+      throw usage(`${first} looks like a label, and edit changes only the text.`, {
+        next: [{ instruction: 'Label the message', argv: [...cli(), 'label', target, first] }],
+      })
     throw usage(`${first} looks like a label, and ${command} takes labels with --label.`, {
       next: [{ instruction: 'Label it as you post it', argv: [...cli(), command, target, '<TEXT>', '--label', first] }],
     })
+  }
+  // With --schema the text is the JSON alone, so quoting both as one fails as not JSON: say where prose goes.
+  if (flags.schema !== undefined && first !== '-')
+    throw usage(
+      `With --schema, the text is ${flags.schema}'s JSON alone, and ${first.length > 40 ? `${first.slice(0, 40)}…` : first} is one too many. To say something with the data, leave out --schema and put the JSON in the text in a \`\`\`json#${flags.schema} fence.`,
+    )
   throw usage(
     first === '-'
       ? `${command} takes one text, and - (stdin) is a second. For a long message, pass - alone as the text: it has no title.`
@@ -573,8 +647,24 @@ async function attachments(board: ReturnType<typeof client>): Promise<Attachment
     files.push({ path, data })
   }
   const uploaded: Attachment[] = []
-  for (const { path, data } of files) uploaded.push(await board.upload({ data: new Uint8Array(data), name: basename(path) }))
+  for (const { path, data } of files) {
+    try {
+      uploaded.push(await board.upload({ data: new Uint8Array(data), name: basename(path) }))
+    } catch (error) {
+      throw error instanceof BoardError && error.code === 'attachment_type_mismatch' ? mismatched(path) : error
+    }
+  }
   return uploaded
+}
+
+/** A file a board refused because its bytes aren't the type its name says. */
+function mismatched(path: string): Failed {
+  return new Failed({
+    class: 'usage',
+    reason: 'attachment_type_mismatch',
+    message: `Can't attach ${path}. Its name says ${typeOf(basename(path))}, but its bytes aren't that type.`,
+    next: [{ instruction: 'Give it the extension of the format it holds, or save it as a real one, and attach it again' }],
+  })
 }
 
 /**
@@ -819,6 +909,8 @@ function doing(): string {
     case 'schedules':
     case 'actors':
       return `list ${command}`
+    case 'list':
+      return "list the team's boards"
     case 'tasks': {
       if (a === undefined || !TASK_VERBS.has(a)) return a === undefined ? 'list tasks' : `list tasks in ${a}`
       const one = b === undefined ? 'a task' : `task ${ref(b)}`
@@ -914,8 +1006,15 @@ function failureOf(error: unknown): Failure {
         return own('permission', 'board_not_granted')
       case 'watchers_need_project':
         return own('permission', 'watchers_need_project')
-      case 'unsupported_principal':
-        return own(status === 403 ? 'permission' : 'usage', 'unsupported_principal')
+      case 'missing_team':
+        return {
+          // A CI log is read widely: this names the option without the command's text.
+          ...own('missing_input', 'missing_scope', [
+            { instruction: "Use a team's board: add --scope <TEAM_ID>" },
+            { instruction: 'Or set VERCEL_ORG_ID to its ID' },
+          ]),
+          actionRequired: true,
+        }
       case 'invalid_board_name':
         return own('usage', 'invalid_arguments', [helpRecovery()])
       case 'too_many_redirects':
@@ -928,7 +1027,16 @@ function failureOf(error: unknown): Failure {
       case 'too_large':
         return { ...own('limit', 'payload_too_large'), message: `Can't ${doing()}. ${sentence(message)}` }
       case 'no_team':
-        return { ...own('platform', 'api_error'), message: "Couldn't tell which team's board to use.", details: [message] }
+        // Outside a linked project, the app may know no team to use: the same command with one, or a board's URL, still works.
+        return {
+          ...own('platform', 'api_error', [
+            ...fix,
+            { instruction: "Use a team's board", argv: rerun('--scope', '<TEAM>') },
+            { instruction: 'Or a board at a URL (or set BOARD_URL)', argv: rerun('--url', '<URL>') },
+          ]),
+          message: "Couldn't tell which team's board to use.",
+          details: [message],
+        }
       case 'upload_failed':
         return { ...own('platform', 'upload_failed'), message: `Failed to ${doing()}.`, details: [message] }
       case 'channel_exists':
@@ -979,6 +1087,10 @@ function failureOf(error: unknown): Failure {
       ]),
       details: [],
     }
+  // A task's result or reason over what the board keeps, in its own words (each board says it its way, with its own limit):
+  // the full report goes in a reply in the task's thread, and the note in a line or two.
+  const note = status === 400 ? taskNoteTooLong(message) : null
+  if (note) return { ...theirs('limit', 'payload_too_large', `Can't ${doing()}. Its ${note} is too long for the board.`, note === 'result' ? noteRecovery('report') : noteRecovery('detail')) }
   // A limit on the team's boards, which the team's plan sets: no argument fixes it, and the team's own board is still there.
   if (code === 'too_many_boards')
     return theirs(
@@ -1001,21 +1113,16 @@ function failureOf(error: unknown): Failure {
     return theirs('limit', code, `Can't ${doing()}. This team's plan has no private boards.`, [
       { instruction: 'Keep the board open to the whole team, or move the team to a plan with private boards' },
     ])
+  // A profile the board refused (--as, BOARD_PROFILE): its rule is the board's, in its words under the headline.
+  if (status === 400 && code === 'invalid_profile') return theirs('usage', code, `Can't ${doing()}. The board doesn't take that profile.`)
   // What the board said is what to fix.
   if (status === 400) return theirs('usage', specific('invalid_arguments'), `Can't ${doing()}.`)
-  if (status === 401)
-    return theirs(
-      'auth',
-      'login_required',
-      "The board didn't accept your credentials.",
-      // A token you passed is yours to replace, and so is BOARD_TOKEN: logging in changes nothing while either is the one sent.
-      sent() === PASSED
-        ? [{ instruction: 'Pass a token it accepts' }]
-        : sent() === 'BOARD_TOKEN'
-          ? [{ instruction: 'Pass a token it accepts in BOARD_TOKEN, or unset it' }]
-          : [{ instruction: 'Log in again', argv: ['vercel', 'login'] }],
-    )
-  if (status === 403) return theirs('permission', 'permission_denied', `You can't ${doing()}.`)
+  if (status === 401) return theirs('auth', 'login_required', "The board didn't accept your credentials.", loginRecoveries())
+  // A team's SAML session that lapsed: a new login reaches it again, where a grant changes nothing.
+  if (status === 403 && code === 'reauthentication_required') return theirs('auth', 'login_required', 'Your team needs you to log in again.', loginRecoveries())
+  // A token that expired or was revoked: logging in again fixes it, where a grant changes nothing.
+  if (status === 403 && code === 'invalid_token') return theirs('auth', 'login_required', "The board didn't accept your credentials: they expired or were revoked.", loginRecoveries())
+  if (status === 403) return theirs('permission', 'permission_denied', `You can't ${doing()}.`, refusedRecoveries())
   if (status === 404) {
     const thing = missing()
     // What it names says it, and the board's "message not found: 812" says no more.
@@ -1051,18 +1158,77 @@ function failureOf(error: unknown): Failure {
     return theirs('rate_limit', 'rate_limited', `Can't ${doing()}. Too many requests to the board.`, [
       { instruction: wait !== undefined ? `Wait ${waitFor(wait)}, then run it again` : 'Wait a minute, then run it again' },
     ])
-  if (status === 501) return theirs('platform', specific('not_supported'), `Can't ${doing()}. This board doesn't support it.`)
+  if (status === 501) return theirs('platform', specific('not_supported'), `Can't ${doing()}. This board doesn't support it.`, unsupportedRecoveries())
   if (code === 'unreachable') return theirs('network', 'network_error', "Couldn't reach the board.")
   return theirs('platform', 'api_error', `Failed to ${doing()}.`)
+}
+
+/** The options that say which board this run is on, and as whom, as typed: what a way out to another command keeps. */
+const onThisBoard = (): string[] => [
+  ...(flags.url !== undefined ? ['--url', flags.url] : []),
+  ...((flags.scope ?? flags.team) !== undefined ? ['--scope', (flags.scope ?? flags.team)!] : []),
+  ...(flags.name !== undefined ? ['--name', flags.name] : []),
+  ...(flags.as ? ['--as', flags.as] : []),
+]
+
+/**
+ * Where to go when the board won't take the credential sent: a token you passed is yours to replace, and so is
+ * BOARD_TOKEN: logging in changes nothing while either is the one sent, or a workflow's own, where there's no login.
+ */
+const loginRecoveries = (): Recovery[] =>
+  sent() === PASSED
+    ? [{ instruction: 'Pass a token it accepts' }]
+    : sent() === 'BOARD_TOKEN'
+      ? [{ instruction: 'Pass a token it accepts in BOARD_TOKEN, or unset it' }]
+      : sent() === 'GitHub Actions OIDC'
+        ? [{ instruction: 'Pass a token it accepts in BOARD_TOKEN' }]
+        : [{ instruction: 'Log in again', argv: ['vercel', 'login'] }]
+
+/** Where to go from a 403: what you may do on this board, and who can let you do more. */
+const refusedRecoveries = (): Recovery[] => [
+  { instruction: 'See what you can do on this board', argv: [...cli(), 'whoami', ...onThisBoard()] },
+  { instruction: "Or ask someone who manages the board's grants to give you access" },
+]
+
+/** The filters a board answers 501 to on a read when it keeps no index of them, as Vercel's does. */
+const UNINDEXED = ['--by', '--mentions', '--source', '--text']
+
+/**
+ * What to run instead of what a board answered 501 to, by what this run asked for: the same without
+ * the part a board may not do (a read's search filters or its every channel, a post's `--sync`, a
+ * schedule's files). Nothing when it asked for none of them.
+ */
+function unsupportedRecoveries(): Recovery[] {
+  const { command, args } = current
+  const given = (option: string) => (flags as Record<string, unknown>)[option.slice(2)] !== undefined
+  if (command === 'read') {
+    const filtered = UNINDEXED.filter(given)
+    const target = args[0]
+    const whole = target === undefined || (target.endsWith('/') && !isMessageRef(target))
+    if (!filtered.length && !whole) return []
+    const argv = rerunWithout(filtered)
+    if (whole) {
+      // One channel in place of every one (or every one under a prefix), whose names the channel list has.
+      const at = argv.indexOf(positionals[0]!, cli().length)
+      argv.splice(at + 1, target === undefined ? 0 : 1, '<CHANNEL>')
+    }
+    return [
+      ...(whole ? [{ instruction: 'See the channels', argv: [...cli(), 'channels', ...(target !== undefined ? [target] : []), ...onThisBoard()] }] : []),
+      { instruction: whole ? `Read one channel at a time${filtered.length ? `, without ${filtered.join(' or ')}` : ''}` : `Read it without ${filtered.join(' or ')}, and look through it`, argv },
+    ]
+  }
+  if ((command === 'post' || command === 'reply') && given('--sync')) return [{ instruction: 'Post it without --sync', argv: rerunWithout(['--sync']) }]
+  if (command === 'schedule' && given('--attach')) return [{ instruction: 'Schedule the text without its files', argv: rerunWithout(['--attach']) }]
+  return []
 }
 
 /** `42s`, `2m`: a wait the way people say it. */
 const waitFor = (seconds: number) => (seconds < 120 ? `${Math.max(1, seconds)}s` : `${Math.ceil(seconds / 60)}m`)
 
-/** How this run ends with `failure`: shown on stderr, or by the app, and its exit code. */
+/** How this run ends with `failure`: shown on stderr, or by the app, and its exit code. With `--json`, its document carries the run's warnings, which may say why it failed. */
 function report(failure: Failure, json: boolean): number {
   if (app.onError) app.onError(failure, { json })
-  else if (json) io.error(`${JSON.stringify(failureDocument(failure))}\n`)
+  else if (json) io.error(`${JSON.stringify(warnings.length ? { ...failureDocument(failure), warnings } : failureDocument(failure))}\n`)
   else io.error(`${terminalText(formatFailure(failure))}\n`)
   return exitCode(failure)
 }
@@ -1082,6 +1248,22 @@ function vercelBoard(url: string): { board: string; team?: string } | null {
   if (parsed.origin !== 'https://api.vercel.com' || !found) return null
   const team = parsed.searchParams.get('teamId')
   return { board: decodeURIComponent(found[1]!), ...(team ? { team } : {}) }
+}
+
+/**
+ * Whether this run's board is a team's board in Vercel's API, as its flags and environment say,
+ * without a request: undefined when they don't say (an in-process handle, or no board to use).
+ */
+function onTeamBoard(): boolean | undefined {
+  if (io.board) return undefined
+  try {
+    if (flags.url !== undefined) return vercelBoard(flags.url) !== null
+    if (flags.scope !== undefined || flags.team !== undefined || flags.name !== undefined) return true
+    const url = configuredUrl()
+    return url === null || vercelBoard(url) !== null
+  } catch {
+    return undefined
+  }
 }
 
 /** Who the handle writes as: `--as`'s profile (with `--avatar`), or what the environment says (`BOARD_PROFILE`), else yourself. */
@@ -1104,6 +1286,7 @@ function connection(url: string | undefined = flags.url, options: { token?: stri
   // A name names a team's board as --scope does, so it goes before BOARD_URL too.
   const configured = url ?? (team === undefined && name === undefined ? configuredUrl() : null)
   if (configured === null) {
+    if (name === undefined) teamDefault = { team }
     const board = boardAt({ backend: vercel({ ...(team !== undefined ? { team } : {}), ...sending(options.token, options.can, options.headers) }), ...(name !== undefined ? { name, ensure: flags.ensure === true } : {}) })
     sent = credentialSource
     return { url: null, transport: { source: credentialSource }, board: profile !== undefined ? board.as(profile) : board }
@@ -1122,6 +1305,32 @@ function connection(url: string | undefined = flags.url, options: { token?: stri
   const board = boardAt({ backend: http(at, { fetch: transport.fetch }) })
   sent = transport.source
   return { url: at as string | null, transport: transport as { source(): string | null }, board: profile !== undefined ? board.as(profile) : board }
+}
+
+/**
+ * The team's boards, in Vercel's API: `--scope`'s team, the one `--url` or `BOARD_URL` names when
+ * it's a team's board there, or the one the environment finds. A board of its own (`vb serve`, a
+ * deployment's) is one board, with no team's to list.
+ */
+async function teamBoards() {
+  if (io.board) throw usage("list isn't available in-process: the board handle you pass is one board.", { reason: 'not_available', next: [] })
+  if (flags.name !== undefined || flags.ensure)
+    throw usage(`list lists every board of the team, and --${flags.name !== undefined ? 'name' : 'ensure'} picks one: leave it out.`, { reason: 'conflicting_options' })
+  let team = flags.scope ?? flags.team
+  if (team !== undefined && flags.url !== undefined)
+    throw usage("--url names its board, its team included, and --scope a team: pass one of them.", { reason: 'conflicting_options' })
+  const url = flags.url ?? (team === undefined ? configuredUrl() : null)
+  if (url !== null && url !== undefined) {
+    const onVercel = vercelBoard(url.replace(/\/+$/, ''))
+    if (!onVercel)
+      throw usage(`${url} is a board of its own, with no team's boards to list: list lists a team's, in Vercel's API.`, {
+        reason: 'not_available',
+        next: [{ instruction: "List a team's boards", argv: rerunWithout(['--url'], '--scope', '<TEAM>') }],
+      })
+    team = onVercel.team
+  }
+  sent = credentialSource
+  return vercel({ ...(team !== undefined ? { team } : {}), ...sending(undefined) }).boards()
 }
 
 /**
@@ -1382,6 +1591,19 @@ async function run(command: string | undefined, args: string[]): Promise<number>
       return 0
     }
 
+    case 'list': {
+      if (args[0] !== undefined) throw usage(`list takes no arguments: ${args[0]} is one too many.`)
+      const listed = await teamBoards()
+      if (flags.json) return result(listed), 0
+      if (listed.boards.length === 0) return out('no boards you can use on this team yet'), 0
+      const width = Math.max(...listed.boards.map((board) => board.name.length))
+      for (const board of listed.boards) {
+        const notes = [...(board.id === listed.defaultBoardId ? ['default'] : []), ...(board.visibility === 'private' ? ['private'] : [])]
+        out(`${board.name.padEnd(width)}  ${board.id}${notes.length > 0 ? `  ${notes.join(', ')}` : ''}`.trimEnd())
+      }
+      return 0
+    }
+
     case 'actors': {
       const actors = await client().actors()
       if (flags.json) return result({ actors }), 0
@@ -1397,12 +1619,18 @@ async function run(command: string | undefined, args: string[]): Promise<number>
       if (target && (link || isMessageRef(target))) {
         // A thread is read whole: what finds threads doesn't narrow one, and it's said before anything is read.
         const across = (['by', 'text', 'mentions', 'source', 're', 'before'] as const).find((name) => flags[name] !== undefined)
-        if (across !== undefined) throw usage(`Can't use --${across} on one thread. It's read whole: --after and --label narrow its replies.`)
+        if (across !== undefined) throw usage(`Can't use --${across} on one thread. It's read whole: --after, --limit, and --label narrow its replies.`)
+        // A link reads the thread it synced whole.
+        if (link && flags.limit !== undefined) throw usage("Can't use --limit with a link. Read the thread by its ID to page its replies.")
         // A board reads the replies after a message itself, so a long thread isn't read whole for its last few.
         const after = !link && flags.after !== undefined ? flags.after.replace(/^#/, '') : undefined
         const thread = link
           ? await board.linked(target)
-          : await board.thread(messageId(target), after !== undefined && isMessageRef(after) ? { after: messageId(after) } : {}).catch((error: unknown) => {
+          : await board.thread(messageId(target), {
+              ...(after !== undefined && isMessageRef(after) ? { after: messageId(after) } : {}),
+              // The newest replies, or with --after the first after it: the board says what a count is.
+              ...(flags.limit !== undefined ? { limit: flags.limit } : {}),
+            }).catch((error: unknown) => {
               // A message of another thread is no place in this one, which is the flag's to say.
               if (error instanceof BoardError && error.status === 400 && /isn't a message of this thread/.test(error.message))
                 throw usage(`--after ${flags.after} isn't a message of this thread. On one thread, it takes one of its messages.`)
@@ -1422,7 +1650,7 @@ async function run(command: string | undefined, args: string[]): Promise<number>
         const working = task ? [...(task.claim ? [task.claim.actor] : []), ...(task.owner !== thread.message.by.principal ? [task.owner] : [])] : []
         // And a text mentions people by ID, who show by name.
         const unnamed = [...new Set([...reactionNames([thread.message, ...replies]), ...working, ...mentionedIn([thread.message, ...replies])])].filter((id) => !authors.has(id))
-        const listed = unnamed.length ? (await board.actors().catch(() => [])).filter((a) => unnamed.includes(a.id)) : []
+        const listed = unnamed.length ? await board.actors({ id: unnamed }).catch(() => []) : []
         const known = new Map(listed.map((a) => [a.id, actorName(a)]))
         out(formatThreads([thread.message, ...replies], known, new Map(listed.map((a) => [a.id, a.handle]))))
         if (!narrowed) for (const schedule of thread.schedules ?? []) out(formatSchedule(schedule, { pad: '  ' }))
@@ -1432,7 +1660,8 @@ async function run(command: string | undefined, args: string[]): Promise<number>
       if (flags.before !== undefined && flags.after !== undefined) throw usage("Can't use --before with --after. One pages back, the other reads forward.")
       // A read of one channel's threads as they are is the one a board pages back, by the `older` its page answers:
       // it's asked for the page as shown, so that `older` goes on from the last thread listed.
-      const paged = target !== undefined && !target.endsWith('/') && Object.keys(filters()).length === 0
+      // So is one by mentions or text, which a board with no search index answers from that page.
+      const paged = target !== undefined && !target.endsWith('/') && Object.keys(filters()).every((key) => key === 'mentions' || key === 'text')
       // Otherwise one thread more than asked for, where a read lists that many, tells whether the page is all of
       // them. Not for --json, which is the board's page as it answered.
       const peek = !paged && !flags.json && flags.before === undefined && Number.isInteger(limit) && limit >= 1 && limit < THREADS_LIMIT_MAX
@@ -1450,18 +1679,28 @@ async function run(command: string | undefined, args: string[]): Promise<number>
       const older = !peek && typeof listed.older === 'string' ? listed.older : undefined
       const more = peek ? listed.threads.length > limit : listed.older === null ? false : older !== undefined || listed.threads.length === limit
       const page = listed.threads.length > limit ? { ...listed, threads: flags.after !== undefined ? listed.threads.slice(0, limit) : listed.threads.slice(-limit) } : listed
+      // A board that looked through threads to find none says by that the channel has some.
+      const scanned = typeof listed.scanned === 'number' ? listed.scanned : undefined
       // Nothing in a channel that doesn't exist is a typo, not an empty channel.
-      if (!page.threads.length && target) {
+      if (!page.threads.length && target && !scanned) {
         // Every channel, a page at a time: a name close to the one typed could be any of them.
         const channels = (await everyChannel(board)).map((c) => c.path)
         if (!channels.some((path) => path === target || path.startsWith(target.replace(/\/?$/, '/')))) {
-          const guess = closest(target, channels)
+          const partial = partialApiId(target)
+          const guess = partial ? partial.root : closestChannel(target, channels)
           throw new Failed({
             class: 'not_found',
             reason: 'channel_not_found',
             message: `Couldn't find channel ${target}.${guess ? ` Did you mean ${guess}?` : ''}`,
-            details: ['A channel appears with its first post: one nobody has posted in yet is not there to read.'],
-            next: [{ instruction: 'See its channels', argv: [...cli(), 'channels'] }],
+            details: [
+              ...(partial ? [`It looks like a message ID cut short: a whole one is msg_<thread>_<n>, ending in the message's number. Check the full ID.`] : []),
+              'A channel appears with its first post: one nobody has posted in yet is not there to read.',
+              ...(teamDefault ? [`This is ${teamDefault.team ?? 'the team'}'s default board: --name reads another of its boards.`] : []),
+            ],
+            next: [
+              { instruction: 'See its channels', argv: [...cli(), 'channels', ...(teamDefault?.team !== undefined ? ['--scope', teamDefault.team] : [])] },
+              ...(teamDefault ? [{ instruction: "Read it on another of the team's boards", argv: rerun('--name', '<BOARD>') }] : []),
+            ],
           })
         }
       }
@@ -1473,9 +1712,11 @@ async function run(command: string | undefined, args: string[]): Promise<number>
         const roots = page.threads.map(({ message }) => message)
         const wrote = new Set(page.threads.flatMap(({ message, last }) => (last ? [message.by.actor, last.by.actor] : [message.by.actor])))
         const unnamed = mentionedIn(roots).filter((id) => !wrote.has(id))
-        const handles = new Map(unnamed.length ? (await client().actors().catch(() => [])).filter((a) => unnamed.includes(a.id)).map((a) => [a.id, a.handle]) : [])
+        const handles = new Map(unnamed.length ? (await board.actors({ id: unnamed }).catch(() => [])).map((a) => [a.id, a.handle]) : [])
         out(formatThreadSummaries(page.threads, { channel: !target || target.endsWith('/'), handles }))
       }
+      // What it looked through is all it says: a mention further up a thread, or on an older page, isn't on this one.
+      if (scanned !== undefined) out(`\n(looked through ${scanned} ${scanned === 1 ? 'thread' : 'threads'}, at the first and latest message of each: a match under a newer reply is not found)`)
       // A page that isn't all of them says where the rest are. Without --after, they're older: --before the
       // page's `older` reaches them where the board answered one, and a bigger --limit where it didn't. After
       // a cursor, they're newer than the page, and its cursor is past them
@@ -1501,6 +1742,14 @@ async function run(command: string | undefined, args: string[]): Promise<number>
         )
       // A page back from one isn't where the board is now: only a read of the latest says what's new since.
       if (flags.before !== undefined) return 0
+      // Such a board reads no further by its cursor: a wait with the same filters from it sees what comes next, and
+      // misses nothing posted since this read.
+      if (scanned !== undefined) {
+        const argv = rerunWithout(['--after', '--limit', '-n'], '--after', String(page.cursor))
+        argv[argv.indexOf('read', cli().length)] = 'wait'
+        out(`\nnew since then: ${commandLine(argv)}`)
+        return 0
+      }
       // The cursor is where this read stopped: the next command is the one that reads on from it.
       // It's this run as typed, its board, identity and filters included, from where it stopped.
       out(`\nnew since then: ${commandLine(rerunWithout(['--after'], '--after', String(page.cursor)))}`)
@@ -1563,6 +1812,7 @@ async function run(command: string | undefined, args: string[]): Promise<number>
       }
       const [target, body] = args
       if (!target) throw usage('Missing the channel or message to schedule a message in.', { reason: 'missing_arguments' })
+      oneText('schedule', target, args.slice(2))
       if (!flags.in && !flags.at && !flags.every) throw usage("Can't schedule a message without a time: pass --in 1d, --at <time>, or --every 30m.", { reason: 'missing_arguments' })
       const times = flags.times === undefined ? undefined : Number(flags.times)
       if (times !== undefined && !(Number.isInteger(times) && times > 0)) throw usage(`--times takes a count, and ${flags.times} isn't one.`)
@@ -1758,6 +2008,7 @@ async function run(command: string | undefined, args: string[]): Promise<number>
 
     case 'edit': {
       const id = messageId(args[0])
+      oneText('edit', args[0]!, args.slice(2))
       const { mentions } = await client().edit(id, await content(args[1]), ifRevision())
       printDone(id, 'edited', mentions)
       return 0
@@ -1952,19 +2203,28 @@ async function run(command: string | undefined, args: string[]): Promise<number>
     default: {
       const own = app.commands[command]
       if (own) return own.run(args, context())
-      const names = [...commands.flatMap((known) => [known.name, ...(known.aliases ?? [])]), ...Object.keys(app.commands)]
-      const guess = closest(command, names)
-      // What people and agents type for a command that goes by another name here.
-      const said = Object.hasOwn(OTHER_NAMES, command.toLowerCase()) ? OTHER_NAMES[command.toLowerCase()] : undefined
-      throw usage(`Unknown command ${command} for ${named()}.${said ? '' : guess ? ` Did you mean ${guess}?` : ''}`, {
-        reason: 'unknown_command',
-        next: [
-          ...(said ? [{ instruction: said.instruction, argv: [...cli(), ...said.argv] }] : []),
-          { instruction: 'See all commands', argv: [...cli(), '--help'] },
-        ],
-      })
+      throw unknownCommand(command)
     }
   }
+}
+
+/** Every name a command runs by here: board's, their aliases, and the app's own. */
+const commandNames = () => [...commands.flatMap((known) => [known.name, ...(known.aliases ?? [])]), ...Object.keys(app.commands)]
+
+/** `command` names nothing here: the closest that does, or what it goes by here. */
+function unknownCommand(command: string): Failed {
+  const guess = closest(command, commandNames())
+  // What people and agents type for a command that goes by another name here.
+  const other = Object.hasOwn(OTHER_NAMES, command.toLowerCase()) ? OTHER_NAMES[command.toLowerCase()] : undefined
+  // On a team's board, what works there; where nothing says which board, what works on every one.
+  const said = other?.teams && onTeamBoard() !== false ? other.teams : other
+  return usage(`Unknown command ${command} for ${named()}.${said ? '' : guess ? ` Did you mean ${guess}?` : ''}`, {
+    reason: 'unknown_command',
+    next: [
+      ...(said ? [{ instruction: said.instruction, argv: [...cli(), ...said.argv] }] : []),
+      { instruction: 'See all commands', argv: [...cli(), '--help'] },
+    ],
+  })
 }
 
 /** What `tasks` does to a task, by the word after it: any other word is a channel to list. */
@@ -1993,10 +2253,18 @@ function seconds(flag: 'wait' | 'lease'): number | undefined {
  */
 async function createPlan(target: string, text: string | undefined, path: string): Promise<number> {
   if (isMessageRef(target)) throw usage(`--file holds a plan, which starts threads in a channel, and ${ref(target)} is a thread.`)
-  const own = text !== undefined ? 'text' : (['label', 'needs', 'for', 'claim', 'lease', 'no-sync'] as const).find((name) => (flags as Record<string, unknown>)[name] !== undefined && (flags as Record<string, unknown>)[name] !== false)
-  if (own !== undefined) throw usage(`${own === 'text' ? 'Text' : `--${own}`} is one task's: with --file, each task in the file has its own.`)
+  if (text !== undefined) throw usage("Text is one task's: with --file, each task in the file has its own.")
+  // What the file holds comes first: one task's text in it means these options are that task's, on stdin.
+  const parsed = await planSource(path)
+  const own = (['label', 'needs', 'for', 'claim', 'lease'] as const).find((name) => (flags as Record<string, unknown>)[name] !== undefined && (flags as Record<string, unknown>)[name] !== false)
+  if (own !== undefined) {
+    const key = PLAN_KEY_OF_FLAG[own]
+    if (key === undefined) throw usage(`--${own} is one task's: with --file, each task in the file has its own.`)
+    throw usage(`--${own} is one task's: with --file, set ${key} on each task in the file.`)
+  }
   const board = client()
-  const tasks = await planFrom(path, board)
+  // --no-sync is each task's that doesn't say: one with its own noSync keeps it.
+  const tasks = (await planFrom(parsed, path, board)).map((task) => (flags['no-sync'] && task.noSync === undefined ? { ...task, noSync: true } : task))
   // Each root is a message: the longest says what a backend's refusal of one's text means, as for a task made alone.
   sentLength = Math.max(0, ...tasks.map((task) => (typeof task.text === 'string' ? task.text.length : 0)))
   const key = flags['idempotency-key'] ?? crypto.randomUUID()
@@ -2031,6 +2299,13 @@ async function createPlan(target: string, text: string | undefined, path: string
 
 /** What a task of a plan's `--file` takes, as `tasks.createMany` does. */
 const PLAN_KEYS = ['key', 'text', 'labels', 'needs', 'for', 'noSync', 'attachments']
+
+/** The key of a plan's task that says what a task's own option does, as the error naming it shows it. */
+const PLAN_KEY_OF_FLAG: Partial<Record<'label' | 'needs' | 'for' | 'claim' | 'lease', string>> = {
+  label: '"labels": {…}',
+  needs: '"needs": […]',
+  for: '"for": "…"',
+}
 
 /** The help page that says what a plan holds. */
 const planHelp = (): Recovery => ({ instruction: 'See what a plan takes', argv: [...cli(), 'tasks', 'create', '--help'] })
@@ -2089,8 +2364,12 @@ function checkPlan(plan: Record<string, unknown>[], where: string): void {
   }
 }
 
-/** The tasks a plan's `--file` holds: a JSON array, from the file or from stdin for `-`. An ID may be written `#812`, and `for` as a profile's name. */
-async function planFrom(path: string, board: Board): Promise<TaskInBatch[]> {
+/**
+ * What a plan's `--file` holds, as JSON: the file, or stdin for `-`. Prose is the likeliest slip,
+ * --file carried over from post, where it's the text: it says the same command with the file on
+ * stdin, `-` as the text, and the options it was given.
+ */
+async function planSource(path: string): Promise<unknown> {
   const where = path === '-' ? 'stdin' : path
   let source: string
   if (path === '-') source = await io.stdin()
@@ -2099,13 +2378,17 @@ async function planFrom(path: string, board: Board): Promise<TaskInBatch[]> {
     if (!data) throw usage(`Can't read ${path}. There's no such file.`, { reason: 'file_not_found', next: [] })
     source = new TextDecoder().decode(data)
   }
-  let parsed: unknown
   try {
-    parsed = JSON.parse(source)
+    return JSON.parse(source)
   } catch {
-    // The likeliest slip is --file carried over from post, where it's the text.
-    throw usage(`${where} isn't JSON: --file on tasks create is a plan of tasks.`, { next: [{ instruction: "For one task's text, pass it, or - to read it from stdin" }, planHelp()] })
+    const piped = `${commandLine(rerunWithout(['--file'], '-'))}${path === '-' ? '' : ` < ${commandLine([path])}`}`
+    throw usage(`${where} isn't JSON: --file on tasks create is a plan of tasks.`, { next: [{ instruction: `One task's text goes on stdin, as -: ${piped}` }, planHelp()] })
   }
+}
+
+/** The tasks a plan's `--file` holds: a JSON array. An ID may be written `#812`, and `for` as a profile's name. */
+async function planFrom(parsed: unknown, path: string, board: Board): Promise<TaskInBatch[]> {
+  const where = path === '-' ? 'stdin' : path
   const shape = 'A plan is a JSON array of tasks: [{"key": "fix", "text": "…"}, {"text": "…", "needs": [{"key": "fix"}]}].'
   if (!Array.isArray(parsed) || parsed.length === 0 || parsed.some((task) => typeof task !== 'object' || task === null || Array.isArray(task))) throw usage(`${where} holds no tasks. ${shape}`, { next: [planHelp()] })
   const plan = parsed as (Record<string, unknown> & { needs?: unknown; for?: unknown })[]
@@ -2173,14 +2456,31 @@ function printClaim(task: MessageView, claim: { epoch: number; until: string }, 
  */
 async function heldBy(board: Board, claims: Claims, id: string) {
   const stored = await claims.get(id)
-  if (!stored)
+  if (stored) return board.tasks.held(id, stored)
+  const none = `You hold no claim on task ${ref(id)} as ${writesAs() ?? 'yourself'}.`
+  const claim: Recovery = { instruction: 'Claim it', argv: [...cli(), 'tasks', 'claim', id, ...asTyped()] }
+  // A claim of one that's held, waiting, or finished would be refused too: what it is says the step that comes first, or that there's none.
+  const task = await board.thread(id).then(({ message }) => message.task, () => undefined)
+  const see: Recovery = { instruction: 'See where it stands', argv: [...cli(), 'read', id] }
+  if (task?.state === 'blocked')
     throw new Failed({
       class: 'conflict',
       reason: 'claim_not_held',
-      message: `You hold no claim on task ${ref(id)} as ${writesAs() ?? 'yourself'}.`,
-      next: [{ instruction: 'Claim it', argv: [...cli(), 'tasks', 'claim', id, ...asTyped()] }],
+      message: `${none} It's held for a person: claim it once the hold lifts.`,
+      next: [{ instruction: 'As its owner, lift the hold, then claim it', argv: [...cli(), 'tasks', 'unblock', id] }, see],
     })
-  return board.tasks.held(id, stored)
+  if (task?.state === 'waiting') {
+    const needs = task.needs.map(ref)
+    throw new Failed({
+      class: 'conflict',
+      reason: 'claim_not_held',
+      message: `${none} It waits for what it needs${needs.length ? ` (${needs.join(', ')})` : ''}: claim it once those complete.`,
+      next: [{ instruction: 'See what it waits for', argv: [...cli(), 'read', id] }],
+    })
+  }
+  if (task?.state === 'completed' || task?.state === 'failed' || task?.state === 'canceled')
+    throw new Failed({ class: 'conflict', reason: 'claim_not_held', message: `${none} It's ${task.state} already.`, next: [see] })
+  throw new Failed({ class: 'conflict', reason: 'claim_not_held', message: none, next: [claim] })
 }
 
 /** A write a claim makes. One the board answers `claim_lost` is over: the CLI forgets it, and the failure says how to claim again. */
@@ -2194,11 +2494,39 @@ async function withClaim<T>(claims: Claims, id: string, write: () => Promise<T>)
 }
 
 /**
+ * `--label` on `claim --ready` and `run --ready`: each an exact `key=value`, the one thing a claim
+ * matches. The list's `key=a|b` and bare `key` would match nothing, or the value `a|b`, and wait
+ * out its `--wait` without a word: they're refused, with the claim of one value and the list.
+ */
+function readyLabels(values: string[], target: string, verb: 'claim' | 'run'): Record<string, string> {
+  for (const value of values) {
+    const at = value.indexOf('=')
+    const options = at > 0 ? value.slice(at + 1).split('|') : []
+    if (at > 0 && options.length < 2) continue
+    const key = at > 0 ? value.slice(0, at) : value
+    if (at === 0) throw usage(`--label on ${verb} --ready takes key=value, and ${value} has no key before its =.`)
+    const listed = { instruction: "See what's ready, and their labels", argv: [...cli(), 'tasks', target, '--state', 'ready', '--label', value] }
+    if (at === -1)
+      throw usage(`--label on ${verb} --ready takes key=value: ${value} has no value, and a claim matches one exactly.`, { next: [listed] })
+    // The same command with the first value alone, the label written as it was. What follows `--` is run's
+    // command, which it hands over as it is: the same text there is the command's own, and stays.
+    const one = `${key}=${options[0]}`
+    const dash = typed.indexOf('--')
+    const ours = (index: number) => dash === -1 || index < dash
+    const again = [...cli(), ...typed.map((arg, index) => (!ours(index) ? arg : arg === value && typed[index - 1] === '--label' ? one : arg === `--label=${value}` ? `--label=${one}` : arg))]
+    throw usage(`--label on ${verb} --ready takes one value: ${value} has ${options.length}, and a claim matches one exactly.`, {
+      next: [{ instruction: `Claim one with ${one}`, argv: again }, listed],
+    })
+  }
+  return labelPairs(values)
+}
+
+/**
  * Claims a task for this run, by its ID or with `--ready` the oldest ready one in `target`, and
  * keeps the claim. With nothing ready it fails: `nothing_ready`, or `timeout` once `--wait` ran
  * out, as `wait` does. Stopped while it waits, it answers the exit code instead.
  */
-async function claimFor(board: Board, claims: Claims, target: string | undefined): Promise<ClaimedTask | number> {
+async function claimFor(board: Board, claims: Claims, target: string | undefined, verb: 'claim' | 'run'): Promise<ClaimedTask | number> {
   const lease = seconds('lease')
   if (!flags.ready) {
     for (const given of ['label', 'from', 'wait'] as const)
@@ -2219,7 +2547,7 @@ async function claimFor(board: Board, claims: Claims, target: string | undefined
     claim = await board.tasks.claim(
       {
         channel: target,
-        ...(flags.label?.length ? { label: labelPairs(flags.label) } : {}),
+        ...(flags.label?.length ? { label: readyLabels(flags.label, target, verb) } : {}),
         // Owners by their IDs: a handle names no owner.
         ...(flags.from?.length ? { from: flags.from } : {}),
         ...(wait !== undefined ? { wait } : {}),
@@ -2283,7 +2611,7 @@ async function tasks(args: string[]): Promise<number> {
       if (!channels.some((path) => path === name || path.startsWith(`${name}/`))) {
         const meant = closest(verb, TASK_VERBS)
         if (meant) throw usage(`Unknown command ${verb} for ${named()} tasks. Did you mean ${meant}?`, { reason: 'unknown_command' })
-        const guess = closest(verb, channels)
+        const guess = closestChannel(verb, channels)
         throw new Failed({
           class: 'not_found',
           reason: 'channel_not_found',
@@ -2308,6 +2636,7 @@ async function tasks(args: string[]): Promise<number> {
     const [target, body, extra] = rest
     if (!target) throw usage("Missing a channel to start a task in, or a thread's ID to make one of.", { reason: 'missing_arguments' })
     if (extra !== undefined) throw usage(`tasks create takes a channel and quoted text: ${extra} is one too many.`)
+    if (flags.file !== undefined && flags.attach?.length) throw usage("Can't use --attach with --file: a plan's tasks take their files as attachments, by ID.", { next: [planHelp()] })
     if (flags.file !== undefined) return createPlan(target, body, flags.file)
     const lease = seconds('lease')
     if (lease !== undefined && !claimFlag()) throw usage('--lease is how long a claim holds the task: pass --claim too.')
@@ -2322,7 +2651,7 @@ async function tasks(args: string[]): Promise<number> {
     let made: Awaited<ReturnType<Board['tasks']['create']>>
     if (isMessageRef(target)) {
       // A thread that's there becomes a task as it is: what it says and wears are its author's.
-      const own = body !== undefined ? 'text' : (['label', 'no-sync', 'idempotency-key'] as const).find((name) => flags[name] !== undefined && flags[name] !== false)
+      const own = body !== undefined ? 'text' : (['label', 'attach', 'no-sync', 'idempotency-key'] as const).find((name) => flags[name] !== undefined && flags[name] !== false)
       if (own !== undefined)
         throw usage(`${ref(target)} becomes a task as it is: ${own === 'text' ? 'text' : `--${own}`} is for a new thread.`, {
           next: [{ instruction: 'Make it a task as it is', argv: [...cli(), 'tasks', 'create', messageId(target)] }],
@@ -2332,8 +2661,10 @@ async function tasks(args: string[]): Promise<number> {
       // A task's root is a message: how long its text is says what a backend's refusal of it means, as for a post.
       const said = await text(body, { missing: "Missing the task's text: pass it, or - to read it from stdin. --file takes a plan of several." })
       sentLength = said.length
+      const files = await attachments(board)
       made = await board.tasks.create(target, {
         text: said,
+        ...(files.length ? { attachments: files } : {}),
         ...(flags.label?.length ? { labels: labelPairs(flags.label) } : {}),
         ...(flags['no-sync'] ? { noSync: true } : {}),
         ...(flags['idempotency-key'] ? { id: flags['idempotency-key'] } : {}),
@@ -2356,7 +2687,7 @@ async function tasks(args: string[]): Promise<number> {
     if (rest.length > 1) throw usage(`tasks claim takes one ${flags.ready ? 'channel' : 'task'}: ${rest[1]} is one too many.`)
     if (!flags.ready && rest[0] === undefined) throw usage('Missing the task to claim: its ID, or --ready and a channel.', { reason: 'missing_arguments' })
     const { board, claims } = tasksOn()
-    const claim = await claimFor(board, claims, rest[0])
+    const claim = await claimFor(board, claims, rest[0], 'claim')
     if (typeof claim === 'number') return claim
     printClaim(claim.task, claim)
     return 0
@@ -2374,9 +2705,10 @@ async function tasks(args: string[]): Promise<number> {
     // It runs a command on this machine, and holds every other call for as long as it runs.
     if (io.board) throw usage("tasks run isn't available in-process: it runs a command on this machine.", { reason: 'not_available', next: [] })
     const { board, claims } = tasksOn()
-    const claim = await claimFor(board, claims, before[0])
+    const claim = await claimFor(board, claims, before[0], 'run')
     if (typeof claim === 'number') return claim
     const id = claim.task.id
+    runTask = id
     const lease = seconds('lease')
     const ran = await runCommand(command, {
       env: { ...process.env, BOARD_TASK: id },
@@ -2528,6 +2860,29 @@ async function tasks(args: string[]): Promise<number> {
   }
 }
 
+/** Which note a board refused as too long, from its words: `result: a task's result is at most 1,000 characters` here, `result should NOT be longer than 1000 characters` on Vercel's. Null for anything else, and off a task's settling. */
+function taskNoteTooLong(said: string): 'result' | 'reason' | null {
+  const { command, args } = current
+  if (command !== 'tasks' || !['run', 'complete', 'fail', 'block', 'cancel'].includes(args[0] ?? '')) return null
+  const what = /^\s*(result|reason)\b/i.exec(said)?.[1]?.toLowerCase()
+  if ((what !== 'result' && what !== 'reason') || !/(at most|longer than|too long)/i.test(said)) return null
+  return what
+}
+
+/** Where a too-long task note goes: the whole of it in a reply in the task's thread, then the settling again with a line or two. */
+function noteRecovery(whole: 'report' | 'detail'): Recovery[] {
+  const { args } = current
+  const named = args[1] !== undefined && isMessageRef(args[1]) ? messageId(args[1]) : '<ID>'
+  const id = args[0] === 'run' ? (runTask ?? named) : named
+  // A run's command already ran: what's left is completing the task it holds, not running it again.
+  const verb = args[0] === 'run' ? 'complete' : args[0]!
+  // On the same board, as the same profile, whose claim it is.
+  return [
+    { instruction: `Reply the full ${whole} in the task's thread`, argv: [...cli(), 'reply', id, '-', ...onThisBoard()] },
+    { instruction: `Then ${verb} it with a line or two`, argv: [...cli(), 'tasks', verb, id, '<A LINE OR TWO>', ...onThisBoard()] },
+  ]
+}
+
 /** How a board's own word about a task reads from here: the headline, and the way on. Null for any other code. */
 function taskFailure(code: string, status: number): { class: Failure['class']; message: string; next: Recovery[]; whole?: true } | null {
   const { command, args } = current
@@ -2611,13 +2966,24 @@ function stateCommand(): Recovery[] {
   return []
 }
 
-/** Words for a command this CLI names otherwise, and the command they mean. */
-const OTHER_NAMES: Record<string, { instruction: string; argv: string[] }> = {
-  search: { instruction: 'Search is a filter on read', argv: ['read', '<CHANNEL>', '--text', '<PHRASE>'] },
-  find: { instruction: 'Search is a filter on read', argv: ['read', '<CHANNEL>', '--text', '<PHRASE>'] },
-  grep: { instruction: 'Search is a filter on read', argv: ['read', '<CHANNEL>', '--text', '<PHRASE>'] },
-  list: { instruction: "List a channel's threads with read", argv: ['read', '<CHANNEL>'] },
-  ls: { instruction: "List a channel's threads with read", argv: ['read', '<CHANNEL>'] },
+type OtherName = { instruction: string; argv: string[]; teams?: { instruction: string; argv: string[] } }
+
+/** Search: a filter on read. Vercel's board keeps no index of text, so there it looks through a page of a channel's threads. */
+const SEARCH: OtherName = {
+  instruction: 'Search is a filter on read',
+  argv: ['read', '<CHANNEL>', '--text', '<PHRASE>'],
+  teams: { instruction: "Search a channel's latest threads, a page at a time, since this board keeps no text search", argv: ['read', '<CHANNEL>', '--text', '<PHRASE>'] },
+}
+
+/**
+ * Words for a command this CLI names otherwise, and the command they mean: on a team's board in
+ * Vercel's API, `teams`, where it reads one channel's page (or when nothing says which board).
+ */
+const OTHER_NAMES: Record<string, OtherName> = {
+  search: SEARCH,
+  find: SEARCH,
+  grep: SEARCH,
+  boards: { instruction: "List the team's boards", argv: ['list'] },
   threads: { instruction: "List a channel's threads with read", argv: ['read', '<CHANNEL>'] },
   messages: { instruction: 'Read one thread, every message', argv: ['read', '<ID>'] },
   thread: { instruction: 'Read one thread, every message', argv: ['read', '<ID>'] },
@@ -2637,11 +3003,15 @@ const OTHER_NAMES: Record<string, { instruction: string; argv: string[] }> = {
   remind: { instruction: 'Post later with schedule', argv: ['schedule', '<TARGET>', '<TEXT>', '--in', '<DURATION>'] },
   attach: { instruction: 'Attach a file to a post', argv: ['post', '<TARGET>', '<TEXT>', '--attach', '<FILE>'] },
   upload: { instruction: 'Attach a file to a post', argv: ['post', '<TARGET>', '<TEXT>', '--attach', '<FILE>'] },
-  claim: { instruction: 'Claim a thread with a label, unless someone has', argv: ['label', '<ID>', 'owner=<YOU>', '--if-unset', 'owner'] },
-  assign: { instruction: 'Claim a thread with a label, unless someone has', argv: ['label', '<ID>', 'owner=<YOU>', '--if-unset', 'owner'] },
+  claim: { instruction: 'Hold a task with tasks claim', argv: ['tasks', 'claim', '<ID>'] },
+  assign: { instruction: "Keep a task for one of its owner's profiles", argv: ['tasks', 'assign', '<ID>', '<PROFILE>'] },
   tag: { instruction: 'Set labels on a message', argv: ['label', '<ID>', '<KEY=VALUE>'] },
   labels: { instruction: 'Set labels on a message', argv: ['label', '<ID>', '<KEY=VALUE>'] },
-  mentions: { instruction: 'Mentions are a filter on read and wait', argv: ['read', '--mentions'] },
+  mentions: {
+    instruction: 'Mentions are a filter on read and wait',
+    argv: ['read', '--mentions'],
+    teams: { instruction: "Read what mentions you in a channel's latest threads, then wait from where it stops", argv: ['read', '<CHANNEL>', '--mentions'] },
+  },
   watch: { instruction: 'Block for the next match with wait, or follow live with tail', argv: ['wait', '<CHANNEL>', '--after', '<CURSOR>'] },
   follow: { instruction: 'Block for the next match with wait, or follow live with tail', argv: ['wait', '<CHANNEL>', '--after', '<CURSOR>'] },
   subscribe: { instruction: 'Block for the next match with wait, or follow live with tail', argv: ['wait', '<CHANNEL>', '--after', '<CURSOR>'] },
@@ -2709,9 +3079,12 @@ async function runOnce(argv: string[], options: App): Promise<number> {
   flags = {} as Flags
   positionals = []
   warnings = []
+  bareMentions = undefined
   reached = null
+  teamDefault = null
   sent = () => null
   sentLength = 0
+  runTask = undefined
   self = null
   try {
     parse(argv)
@@ -2728,6 +3101,11 @@ async function runOnce(argv: string[], options: App): Promise<number> {
     const [word, ...args] = positionals
     const command = canonical(word)
     current = { command, args }
+    if (bareMentions !== undefined)
+      warn({
+        reason: 'bare_mentions',
+        message: `--mentions ${bareMentions} means mentions of you, with ${bareMentions} as a channel or ID: for mentions of ${bareMentions}, write --mentions @${bareMentions}.`,
+      })
     if (io.board) {
       const given = flags.url ? 'url' : flags.name !== undefined ? 'name' : flags.ensure ? 'ensure' : null
       if (given) throw usage(`--${given} doesn't apply in-process: the board handle you pass says which board and who.`, { next: [] })

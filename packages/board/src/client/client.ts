@@ -45,12 +45,14 @@ import type {
   ThreadView,
   TypingResult,
 } from '../api/routes.ts'
+import { ACTORS_BY_ID_MAX } from '../api/routes.ts'
 import type { Actor } from '../contract/folds.ts'
 import type { Mentioned } from '../contract/mentions.ts'
 import { ATTACHMENT_BYTES_MAX, DIRECT_UPLOAD_BYTES_MAX, typeOf } from '../contract/files.ts'
 import type { Attachment } from '../contract/schemas.ts'
 import { normalizeEmoji } from '../contract/emoji.ts'
 import { parseSse } from './sse.ts'
+import { digest } from './ids.ts'
 import { formatProfileHeader } from '../contract/profile-header.ts'
 
 /**
@@ -345,6 +347,20 @@ export type ExplainPrincipal = {
   app?: string
 }
 
+/** Sleeps for `ms`, or until `signal` aborts. */
+function pause(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve()
+    const done = () => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', done)
+      resolve()
+    }
+    const timer = setTimeout(done, ms)
+    signal?.addEventListener('abort', done, { once: true })
+  })
+}
+
 export function createBoardClient(options: ClientOptions) {
   const base = options.url.replace(/\/+$/, '')
   // Browsers reject a bare `fetch` detached from `window` ("Illegal invocation").
@@ -604,7 +620,26 @@ export function createBoardClient(options: ClientOptions) {
       const made = await call<{ channel: ChannelView; created: boolean }>('POST', '/channels', { body: { path } })
       return { ...made, grants: [own.grant, closed.grant] }
     },
-    actors: async () => (await call<{ actors: (Actor & Pick<ActorView, 'verified'>)[] }>('GET', '/actors')).actors,
+    /**
+     * The board's actors, or with `id`, only the ones it names, in a request a hundred: someone the board doesn't
+     * have, or you may not see, is left out. A board from before `id` answers everyone.
+     */
+    actors: async (query: { id?: readonly string[] } = {}) => {
+      type Listed = { actors: (Actor & Pick<ActorView, 'verified'>)[] }
+      if (query.id === undefined) return (await call<Listed>('GET', '/actors')).actors
+      const ids = [...new Set(query.id)]
+      const batches = Array.from({ length: Math.ceil(ids.length / ACTORS_BY_ID_MAX) }, (_, n) => ids.slice(n * ACTORS_BY_ID_MAX, (n + 1) * ACTORS_BY_ID_MAX))
+      const named = (batch: string[]) => call<Listed>('GET', `/actors?${new URLSearchParams(batch.map((id) => ['id', id]))}`).then((page) => page.actors)
+      // The first answer says whether the board narrows by ID: one that named someone it wasn't asked for answers
+      // everyone, so it's the whole answer, and the rest aren't asked for.
+      const first = batches.length > 0 ? await named(batches[0]!) : []
+      const asked = new Set(batches[0])
+      const narrows = first.every((actor) => asked.has(actor.id))
+      const found = narrows ? [...first, ...(await Promise.all(batches.slice(1).map(named))).flat()] : first
+      const wanted = new Set(ids)
+      const seen = new Set<string>()
+      return found.filter((actor) => wanted.has(actor.id) && !seen.has(actor.id) && Boolean(seen.add(actor.id)))
+    },
 
     /**
      * One channel, by its whole name: a board lists messages a channel at a time, never across channels. Its
@@ -711,7 +746,7 @@ export function createBoardClient(options: ClientOptions) {
     createGrants: (inputs: readonly GrantInput[], options: GrantWriteOptions = {}) => call<{ grants: GrantView[] }>('POST', '/grants/batch', { body: { grants: inputs.map(wireGrant), ...goAhead(options) } }),
     /** Adds and removes principals (by who they are, environments aside), or replaces its `can`. Needs what `checkGrantChange` says, for the grant as it was and as it'd be. */
     updateGrant: (id: string, { add, remove, can }: UpdateGrantInput, options: GrantWriteOptions = {}) =>
-      call<{ grant: GrantView }>('PATCH', `/grants/${path(id)}`, {
+      call<{ grant: GrantView }>('POST', `/grants/${path(id)}/update`, {
         body: { ...(add ? { add: add.map(withEnvironments) } : {}), ...(remove ? { remove } : {}), ...(can ? { can: wireCan(can) } : {}), ...goAhead(options) },
       }),
     /**
@@ -751,7 +786,7 @@ export function createBoardClient(options: ClientOptions) {
       if (size > ATTACHMENT_BYTES_MAX) {
         if (size > DIRECT_UPLOAD_BYTES_MAX) throw new BoardError('too_large', `Attachments are at most ${DIRECT_UPLOAD_BYTES_MAX / 1024 / 1024} MB.`, 413)
         const bytes = input.data instanceof Blob ? await input.data.arrayBuffer() : input.data
-        const sha256 = btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))))
+        const sha256 = btoa(String.fromCharCode(...(await digest(bytes))))
         const ticket = await call<{ id: string; url: string; headers: Record<string, string> }>('POST', '/attachments/uploads', { body: { name: input.name, type, size, sha256 } }).catch((error: unknown) => {
           // A board from before direct uploads has no such route.
           if (error instanceof BoardError && error.status === 404 && error.code === 'not_found')
@@ -890,7 +925,7 @@ export function createBoardClient(options: ClientOptions) {
           // A refusal isn't an outage: what the board doesn't do (501) is said, as what the caller got wrong is, and not retried.
       if (error instanceof BoardError && (error.status === 501 || (error.status >= 400 && error.status < 500))) throw error
           state.failed()
-          await new Promise((r) => setTimeout(r, Math.min(30_000, 500 * 2 ** failures++)))
+          await pause(Math.min(30_000, 500 * 2 ** failures++), opts.signal)
           continue
         }
         failures = 0
@@ -903,7 +938,7 @@ export function createBoardClient(options: ClientOptions) {
         } catch (error) {
           if (opts.signal?.aborted) return
           state.failed()
-          await new Promise((r) => setTimeout(r, Math.min(30_000, 500 * 2 ** failures++)))
+          await pause(Math.min(30_000, 500 * 2 ** failures++), opts.signal)
         }
       }
     },
@@ -914,10 +949,34 @@ export function createBoardClient(options: ClientOptions) {
       opts: WaitOptions = {},
     ): Promise<BoardEventView | null> {
       const deadline = Date.now() + duration(opts.timeout ?? '30m')
-      let after = query.after ?? (await poll({ ...query, after: undefined, wait: 0 }, opts.signal)).cursor
+      let failures = 0
+      // An outage isn't an answer: a poll that failed for it goes again after a backoff, as `events` does, until the deadline.
+      const again = async (error: unknown) => {
+        if (opts.signal?.aborted) return
+        if (error instanceof BoardError && (error.status === 501 || (error.status >= 400 && error.status < 500))) throw error
+        if (error instanceof Error && error.name === 'AbortError') throw error
+        const backoff = Math.min(30_000, 500 * 2 ** failures++)
+        if (Date.now() + backoff >= deadline) throw error
+        await pause(backoff, opts.signal)
+      }
+      let after = query.after
+      while (after === undefined && !opts.signal?.aborted) {
+        try {
+          after = (await poll({ ...query, after: undefined, wait: 0 }, opts.signal)).cursor
+        } catch (error) {
+          await again(error)
+        }
+      }
       while (Date.now() < deadline && !opts.signal?.aborted) {
         const wait = Math.max(0, Math.min(25, Math.ceil((deadline - Date.now()) / 1000)))
-        const page = await poll({ ...query, after, wait }, opts.signal)
+        let page: EventsPage
+        try {
+          page = await poll({ ...query, after, wait }, opts.signal)
+        } catch (error) {
+          await again(error)
+          continue
+        }
+        failures = 0
         if (page.events.length > 0) return page.events[0]!
         after = page.cursor
       }
@@ -928,13 +987,26 @@ export function createBoardClient(options: ClientOptions) {
 
 export type { ActorView, BoardEventView, ChannelView, Discovery, EventsPage, Me, MessagesPage, MessageView, ScheduleView, ThreadsPage, ThreadSummaryView, ThreadView }
 
+/**
+ * The code of a refusal, as a board or Vercel's API answered it. Vercel's API refuses a team whose SAML
+ * session has lapsed with a 403 marked `saml`: `reauthentication_required`, which a new login fixes and a grant doesn't.
+ * It refuses a token that expired or was revoked with a 403 marked `invalidToken`: `invalid_token`, which a
+ * refreshed or new login fixes, and a grant doesn't either.
+ */
+export function refusalCode(status: number, error: { code?: string; saml?: unknown; invalidToken?: unknown } | undefined): string | undefined {
+  if (status === 403 && error?.saml === true) return 'reauthentication_required'
+  if (status === 403 && error?.invalidToken === true) return 'invalid_token'
+  return error?.code
+}
+
 async function toError(response: Response): Promise<BoardError> {
   try {
-    const body = (await response.json()) as { error?: { code?: string; message?: string; hint?: unknown } }
+    const body = (await response.json()) as { error?: { code?: string; message?: string; hint?: unknown; saml?: unknown; invalidToken?: unknown } }
     // Retry-After in seconds, as a 429 says it: its date form isn't one a board sends.
     const retryAfter = response.status === 429 ? /^\d{1,6}$/.exec(response.headers.get('retry-after') ?? '')?.[0] : undefined
+    const code = refusalCode(response.status, body.error)
     if (body.error?.message)
-      return new BoardError(body.error.code ?? 'error', body.error.message, response.status, {
+      return new BoardError(code ?? 'error', body.error.message, response.status, {
         ...(typeof body.error.hint === 'string' ? { hint: body.error.hint } : {}),
         origin: handleErrors.has(response) ? 'handle' : 'board',
         ...(retryAfter !== undefined ? { retryAfter: Number(retryAfter) } : {}),

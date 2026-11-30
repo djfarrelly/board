@@ -1,6 +1,7 @@
 // An in-memory `/v1/messageboard`, as Vercel's API behaves: what
 // `vercel()` from `@vercel/board/backend-vercel` is tested against. A bearer token names its principal:
-// `user:u_jb`, `app:oac_1`, or `project:prj_pong:production`.
+// `user:u_jb`, `app:oac_1`, `project:prj_pong:production`, a GitHub Actions run's `github:repo:700001`,
+// or another issuer's caller, `oidc:gitlab.com:project_path:acme/api`.
 import { createHash, randomUUID } from 'node:crypto'
 import { fakeGrants, GrantRefused, type Role, type Who } from './messageboard-grants.ts'
 import { importedHandle, userIdOf } from '../src/contract/profiles.ts'
@@ -13,6 +14,8 @@ type Principal =
   | { type: 'user'; userId: string }
   | { type: 'app'; clientId: string }
   | { type: 'project'; projectId: string; environment: string }
+  | { type: 'github'; repositoryId: string; repository: string }
+  | { type: 'oidc'; issuer: string; subject: string }
   | { type: 'external'; id: string; syncKey: string }
 type Actor = {
   id: string
@@ -104,7 +107,7 @@ type Change = Record<string, unknown> & { createdAt: number; messageId?: string 
 /** On a platform user a project's sync imported, `via` is the project's name, or null, and its environment, and `platform` its key's platform. */
 type ActorView = {
   id: string
-  kind: 'person' | 'agent' | 'deployment' | 'app' | 'external'
+  kind: 'person' | 'agent' | 'deployment' | 'app' | 'workflow' | 'external'
   handle: string
   name?: string
   avatar?: string
@@ -152,8 +155,23 @@ const ACCOUNTS: Record<string, { username: string; name: string }> = {
   u_ada: { username: 'ada', name: 'Ada Lovelace' },
 }
 
+/** An issuer's host and path, as a principal's ID has it: `:` and `%` encoded. */
+const issuerName = (issuer: string) => {
+  const url = new URL(issuer)
+  return `${url.host}${url.pathname.replace(/\/+$/, '')}`.replace(/[%:]/g, (char) => (char === '%' ? '%25' : '%3A'))
+}
 const principalId = (p: Principal) =>
-  p.type === 'external' ? p.id : p.type === 'user' ? `vercel:user:${p.userId}` : p.type === 'app' ? `vercel:app:${p.clientId}` : `vercel:project:${p.projectId}:${p.environment}`
+  p.type === 'external'
+    ? p.id
+    : p.type === 'user'
+      ? `vercel:user:${p.userId}`
+      : p.type === 'app'
+        ? `vercel:app:${p.clientId}`
+        : p.type === 'github'
+          ? `github:repo:${p.repositoryId}`
+          : p.type === 'oidc'
+            ? `oidc:${issuerName(p.issuer)}:${p.subject}`
+            : `vercel:project:${p.projectId}:${p.environment}`
 const samePrincipal = (a: Principal, b: Principal) => principalId(a) === principalId(b)
 /** Whether `actor` may change what `by` wrote: its principal did, and as its profile when it writes as one. */
 const owns = (actor: Actor, by: Actor) => samePrincipal(by.principal, actor.principal) && (!actor.profile || by.id === actor.id)
@@ -164,10 +182,13 @@ const owns = (actor: Actor, by: Actor) => samePrincipal(by.principal, actor.prin
  * Vercel's API reads them today; `protocol` reads them as board's protocol has it: the profile and
  * its avatar in one structured `x-board-profile`, and the other two ignored.
  */
-function actorOf(request: Request, tokens: Record<string, string> = {}, protocol = false): Actor {
+function actorOf(request: Request, tokens: Record<string, string> = {}, protocol = false, repositories: Record<string, string> = REPOSITORIES): Actor {
   const bearer = request.headers.get('authorization')?.replace(/^Bearer /, '') ?? ''
   const token = tokens[bearer] ?? bearer
   const [type, id, environment] = token.split(':')
+  // A run's repository as GitHub names it, and another issuer's subject, which has colons of its own.
+  const repository = type === 'github' && id === 'repo' ? Object.keys(repositories).find((name) => repositories[name] === environment) : undefined
+  const subject = type === 'oidc' && id ? token.slice(`oidc:${id}:`.length) : ''
   const principal: Principal | null =
     type === 'user' && id
       ? { type, userId: id }
@@ -175,7 +196,11 @@ function actorOf(request: Request, tokens: Record<string, string> = {}, protocol
         ? { type, clientId: id }
         : type === 'project' && id && environment
           ? { type, projectId: id, environment }
-          : null
+          : repository
+            ? { type: 'github', repositoryId: environment!, repository }
+            : type === 'oidc' && subject
+              ? { type: 'oidc', issuer: `https://${decodeURIComponent(id!)}`, subject }
+              : null
   if (!principal) throw new Refused(401, 'invalid_token', 'This token is invalid, expired, or revoked.')
   let { name, avatar, session } = {
     name: request.headers.get('x-board-profile') ?? undefined,
@@ -232,6 +257,11 @@ type Accounts = Record<string, { username: string; name: string }>
 function viewOf(names: Pick<Shared, 'accounts' | 'directory' | 'projectIdHandles'>, actor: Actor): Omit<ActorView, 'lastSeenAt'> {
   const p = actor.principal
   if (p.type === 'external') return { id: actor.id, kind: 'external', handle: p.id }
+  // A workflow by its repository, or its token's subject, cut to fit a handle.
+  if (p.type === 'github' || p.type === 'oidc') {
+    const handle = p.type === 'github' ? p.repository : p.subject.slice(0, 128)
+    return actor.profile ? { id: actor.id, kind: 'agent', handle: `${handle}/${actor.profile.name.toLowerCase()}`, name: actor.profile.name } : { id: actor.id, kind: 'workflow', handle }
+  }
   const account = p.type === 'user' ? names.accounts[p.userId] : undefined
   const project = p.type === 'project' && !names.projectIdHandles ? names.directory.projects[p.projectId] : undefined
   const base = p.type === 'user' ? (account?.username ?? p.userId) : p.type === 'app' ? p.clientId : (project ?? `project:${p.projectId}:${p.environment}`)
@@ -255,11 +285,16 @@ const whoOf = (actor: Actor): Who => {
   // A platform user a sync imported makes no requests of their own.
   if (actor.principal.type === 'external') throw new Refused(403, 'forbidden')
   const limit = actor.can ? { limit: actor.can as NonNullable<Who['limit']> } : {}
-  return actor.principal.type === 'user'
-    ? { kind: 'user', userId: actor.principal.userId, ...limit }
-    : actor.principal.type === 'project'
-      ? { kind: 'project', projectId: actor.principal.projectId, environment: actor.principal.environment, ...limit }
-      : { kind: 'app', clientId: actor.principal.clientId, ...limit }
+  const p = actor.principal
+  return p.type === 'user'
+    ? { kind: 'user', userId: p.userId, ...limit }
+    : p.type === 'project'
+      ? { kind: 'project', projectId: p.projectId, environment: p.environment, ...limit }
+      : p.type === 'github'
+        ? { kind: 'github', repositoryId: p.repositoryId, repository: p.repository, ...limit }
+        : p.type === 'oidc'
+          ? { kind: 'oidc', issuer: p.issuer, claims: { sub: p.subject }, ...limit }
+          : { kind: 'app', clientId: p.clientId, ...limit }
 }
 
 /**
@@ -273,6 +308,7 @@ const whoOf = (actor: Actor): Who => {
 type Shared = {
   teamId: string
   inlineThreadMessages: boolean
+  inlineTaskMessages: boolean
   channelNames: boolean
   inlineActors: boolean
   threadsLimit: boolean
@@ -303,6 +339,18 @@ type Shared = {
 }
 
 const STORAGE = 'http://storage.test/'
+
+/** The types Vercel's API shows inline, each held to its format's magic bytes; any other type takes any bytes. */
+const INLINE: Record<string, (bytes: Uint8Array) => boolean> = {
+  'image/png': (b) => starts(b, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  'image/jpeg': (b) => starts(b, [0xff, 0xd8, 0xff]),
+  'image/gif': (b) => starts(b, [0x47, 0x49, 0x46, 0x38]),
+  'image/webp': (b) => starts(b, [0x52, 0x49, 0x46, 0x46]) && starts(b.subarray(8), [0x57, 0x45, 0x42, 0x50]),
+  'video/mp4': (b) => starts(b.subarray(4), [0x66, 0x74, 0x79, 0x70]),
+  'video/webm': (b) => starts(b, [0x1a, 0x45, 0xdf, 0xa3]),
+}
+const starts = (bytes: Uint8Array, signature: number[]) => signature.every((byte, i) => bytes[i] === byte)
+const headerMatches = (type: string, bytes: Uint8Array) => !Object.hasOwn(INLINE, type) || INLINE[type]!(bytes)
 
 /** One board in the fake API, with its own channels, threads, files, watchers, and schedules. */
 function fakeBoard(shared: Shared, boardId: string) {
@@ -1493,6 +1541,10 @@ function fakeBoard(shared: Shared, boardId: string) {
    */
   function listTasks(url: URL, actor: Actor) {
     const query = (name: string) => url.searchParams.get(name)
+    const include = query('include')
+    // An API from before `include=messages` takes no `include`, as it takes no other parameter it doesn't know.
+    if (include !== null && !shared.inlineTaskMessages) throw new Refused(400, 'invalid_request', 'Invalid request: should NOT have additional property `include`.')
+    if (include !== null && include !== 'messages') throw new Refused(400, 'invalid_request')
     const wanted = query('state') ?? 'open'
     const states: TaskState[] | null = wanted === 'all' ? null : wanted === 'open' ? ['waiting', 'ready', 'claimed', 'blocked'] : ['waiting', 'ready', 'claimed', 'blocked', 'completed', 'failed', 'canceled'].includes(wanted) ? [wanted as TaskState] : []
     if (states?.length === 0) throw bad('state is open, all, or a state.')
@@ -1555,7 +1607,15 @@ function fakeBoard(shared: Shared, boardId: string) {
         (query('for') === null || t.task!.for === query('for')) &&
         (needs === null || t.task!.needs.includes(needs)),
     )
-    return { tasks: kept.map(taskOf), cursor }
+    return {
+      tasks: kept.map((t) => {
+        if (include === null) return taskOf(t)
+        // Its newest message when it has replies: its first is in every task.
+        const latest = t.lastMessage && t.lastMessage.sequence > 1 ? t.messages.find((m) => m.sequence === t.lastMessage!.sequence) : undefined
+        return { ...taskOf(t), ...(latest ? { latestMessage: show(latest) } : {}) }
+      }),
+      cursor,
+    }
   }
 
   async function watchers(method: string, rest: string, actor: Actor, parsed: Record<string, any>, url: URL): Promise<unknown> {
@@ -2220,7 +2280,9 @@ function fakeBoard(shared: Shared, boardId: string) {
         if (!attachment || !own) throw new Refused(404, 'attachment_not_found')
         const bytes = stored.get(attachment.id)
         if (!bytes) throw new Refused(409, 'attachment_not_uploaded')
-        if (bytes.byteLength !== attachment.size) throw new Refused(422, 'attachment_mismatch')
+        // As Vercel's API checks them, and says which failed: its size, and an inline type's magic bytes.
+        const mismatch = bytes.byteLength !== attachment.size ? 'size' : !headerMatches(attachment.type, bytes) ? 'media_type' : undefined
+        if (mismatch) throw new Refused(422, 'attachment_mismatch', "The uploaded bytes don't match the attachment's size, SHA-256, or media type.", mismatch)
         attachment.state = 'ready'
         return { attachment }
       }
@@ -2305,7 +2367,10 @@ function fakeBoard(shared: Shared, boardId: string) {
       }
       const again = repeat(actor, body.clientId)
       if (again) return again
-      return once(actor, body.operationId, () => ({ thread: showThread(thread), message: show(post(actor, thread, body as { text: string; replyTo?: number; clientId?: string; attachments?: string[]; after?: number; noSync?: boolean })) }))
+      // A reply's labels commit with it, and take `label` where it's posted.
+      if (Object.keys(body.labels ?? {}).length) tokenMay(actor, 'label', thread.channelId)
+      if (Object.keys(body.labels ?? {}).some((key) => key.startsWith('board.'))) throw new Refused(400, 'reserved_label', "Labels under board. are the board's own.")
+      return once(actor, body.operationId, () => ({ thread: showThread(thread), message: show(post(actor, thread, body as { text: string; replyTo?: number; clientId?: string; labels?: Record<string, string>; attachments?: string[]; after?: number; noSync?: boolean })) }))
     }
     if ((found = /^\/threads\/([^/]+)\/messages\/(\d+)(\/delete|\/reactions|\/labels)?$/.exec(rest))) {
       const thread = threadAt(found[1]!)
@@ -2552,6 +2617,8 @@ export function fakeMessageboard(
     notDefault?: boolean
     /** True for an API that lists threads with their first and newest messages (`include=messages`). Vercel's doesn't yet: `include` is 400 there. */
     inlineThreadMessages?: boolean
+    /** True for an API that lists tasks with their newest messages (`include=messages` on `GET /v2/tasks`). Vercel's doesn't yet: `include` is 400 there. */
+    inlineTaskMessages?: boolean
     /** `false`: an API from before its thread list took `limit`, which is 400 there, and every page is 25 threads. Vercel's takes 1 to 100. */
     threadsLimit?: boolean
     /**
@@ -2633,6 +2700,7 @@ export function fakeMessageboard(
     receipt,
     stored,
     inlineThreadMessages: options.inlineThreadMessages ?? false,
+    inlineTaskMessages: options.inlineTaskMessages ?? false,
     channelNames: options.channelNames ?? false,
     inlineActors: options.inlineActors ?? false,
     boardFeed: options.boardFeed ?? false,
@@ -2667,13 +2735,15 @@ export function fakeMessageboard(
 
   const grantOf = (principal: Extract<Principal, { type: 'project' }>) => `${principal.projectId}:${principal.environment}`
   /**
-   * Who uses a board: a project, where it's granted in its environment; a person, a team-visible
-   * board, or a private one that lists them.
+   * Who uses a board: a project, where it's granted in its environment; a workflow, where it's
+   * granted by its principal; a person, a team-visible board, or a private one that lists them.
    */
-  const mayUse = (actor: Actor, board: Kept) =>
-    actor.principal.type === 'project'
-      ? board.granted === 'all' || board.granted.has(grantOf(actor.principal))
-      : board.members === null || (actor.principal.type === 'user' && board.members.has(actor.principal.userId))
+  const mayUse = (actor: Actor, board: Kept) => {
+    const { principal } = actor
+    if (principal.type === 'project') return board.granted === 'all' || board.granted.has(grantOf(principal))
+    if (principal.type === 'github' || principal.type === 'oidc') return board.granted === 'all' || board.granted.has(principalId(principal))
+    return board.members === null || (principal.type === 'user' && board.members.has(principal.userId))
+  }
   const show = (board: Kept) => ({ id: board.id, teamId, name: board.name, visibility: board.members === null ? 'team' : 'private' })
   const named = (name: string) => boards().some((board) => board.name.toLowerCase() === name.toLowerCase())
 
@@ -2683,7 +2753,7 @@ export function fakeMessageboard(
     if (url.searchParams.get('slug') && url.searchParams.get('slug') !== slug) throw new Refused(403, 'forbidden')
     if (options.notDefault && !url.searchParams.get('teamId') && !url.searchParams.get('slug')) throw new Refused(403, 'forbidden')
     const bearer = request.headers.get('authorization')?.replace(/^Bearer /, '') ?? ''
-    const actor = actorOf(request, options.tokens, options.protocolProfile ?? false)
+    const actor = actorOf(request, options.tokens, options.protocolProfile ?? false, directory.repositories)
     const version = url.pathname.startsWith('/v2/') ? 2 : 1
     const path = url.pathname.replace(/^\/v[12]\/messageboard/, '')
     const method = request.method

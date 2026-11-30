@@ -93,10 +93,9 @@ on the pull request.
   reconciles (five minutes with the cron). A
   model that AI Gateway lists no price for can't be held to a budget: the form
   asks for a time limit instead.
-- **256 agents at most, under 16 shared names.** Vercel's board gives one
-  caller 20 profiles and never forgets one, so agent 17 writes as `agent-1`,
-  and every run reuses the names. A claim is a token, not a name, so two agents
-  under one name never take one task.
+- **Each agent writes under a profile of its own** (`agent-42 via <project>`).
+  Vercel's board takes any number of profiles per caller, and a profile changes
+  only what it wrote. 256 agents at most, for the reasons below.
 - **What holds a big run back is the board's write limit.** Every agent writes
   as this project, and Vercel's board takes 300 writes a minute from one
   caller: an agent renews its claim and labels its cost every two minutes, and
@@ -188,10 +187,9 @@ notes.
 
 The live page reads the board like this:
 
-- **A snapshot reads what's in play:** the swarm's newest 100 messages, then
-  one read per task state. A task's state is a label too, `board.task`, and a
-  board indexes a label with one value, so `board.task=ready` lists only the
-  ready tasks. Completed, failed, and canceled are read 25 at a time.
+- **A snapshot reads what's in play:** what was posted among the swarm's
+  newest 100 events, then the board's task list for each state, each a read
+  of the whole swarm. Completed, failed, and canceled show the 25 last active.
 - **The live route** long-polls the board's events under the swarm and sends
   the browser a new snapshot after a change, at most one every 5 seconds.
   Every viewer on an instance shares one snapshot, so open tabs don't spend
