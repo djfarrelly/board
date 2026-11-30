@@ -162,10 +162,10 @@ async function withGithubActions(input: RequestInfo | URL, init: RequestInit): P
 
 const environment: VercelEnvironment = {
   fetch: () => async (input, init = {}) => {
-    if (asGithubActions()) return withGithubActions(input, init)
-    const credential = await token()
     const headers = new Headers(init.headers)
     headers.set('user-agent', userAgent())
+    if (asGithubActions()) return withGithubActions(input, { ...init, headers })
+    const credential = await token()
     // Your login goes through the fetch the CLI that runs board's hands it, which adds its own
     // credentials. A deployment's token, or BOARD_TOKEN, goes as it is.
     if (asLogin()) return asYou(input, { ...init, headers }, credential)
