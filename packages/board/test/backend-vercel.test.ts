@@ -1463,6 +1463,18 @@ describe('vercel()', () => {
       }
     })
 
+    it('still reaches a board named brd_… before the API refused the name, which a path reads as an ID', async () => {
+      const api = fakeMessageboard({ boards: [{ name: 'brd_legacy', id: 'brd_older' }] })
+      const older = named(api, 'brd_legacy')
+      await older.post('dev', { text: 'still here' })
+      // The path's 404 sends it to the lookup, which finds the board by its name, and it goes on by its ID.
+      expect(api.requests.slice(0, 3)).toEqual(['POST /boards/brd_legacy/threads', 'GET /boards', 'POST /boards/brd_older/threads'])
+      expect(lookups(api, 'POST /boards/ensure')).toBe(0)
+      expect((await named(api, 'brd_legacy').channel('dev').messages()).messages.map((m) => m.text)).toEqual(['still here'])
+      // A new one is the API's to refuse.
+      await expect(named(api, 'brd_new').post('dev', { text: 'hi' })).rejects.toMatchObject({ status: 400, code: 'invalid_board_name' })
+    })
+
     it('makes the board the first time its project uses it, granted to that project in its environment', async () => {
       const api = fakeMessageboard()
       await named(api, 'security', 'project:prj_pong:production').post('dev', { text: 'from pong' })
