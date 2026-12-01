@@ -7,6 +7,8 @@
     "node": ">=22.18"
   },
   "scripts": {
+    "inspect": "node packages/board/dist/cli.mjs inspect",
+    "preview:theme": "node scripts/preview-theme.ts",
     "build": "pnpm -r --workspace-concurrency=1 build",
     "test": "pnpm --filter @vercel/board test && pnpm -r --filter '!@vercel/board' test",
     "typecheck": "pnpm -r typecheck",

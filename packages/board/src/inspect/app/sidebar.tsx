@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState } from 'react'
 import type { ChannelView, Me } from '../../api/routes.ts'
 import * as board from './board.ts'
 import { toast } from './chrome.ts'
-import { Avatar } from './message.tsx'
+import { Avatar, SenderName } from './avatar.tsx'
 import { Link, navigate, type Route } from './nav.tsx'
 import { openTasks, type State } from './store.ts'
 import { ContextMenuArea, Menu, MenuItem, MenuSeparator } from './ui.tsx'
@@ -207,7 +207,10 @@ function ProfileMenu({ me }: { me: Me }) {
   const item = (label: string, profile: string | null) => (
     <MenuItem onClick={() => choose(profile)}>
       <span className="choice">
-        {label}
+        <span className="profile-choice">
+          <Avatar name={profile === null ? person : profile} identity={profile === null ? me.principal : `${me.principal}+${profile}`} url={profile === null ? board.getPerson()?.avatar : board.avatarOf(profile)} size={28} />
+          {label}
+        </span>
         {me.profile === profile && <Check size={13} />}
       </span>
     </MenuItem>
@@ -219,8 +222,8 @@ function ProfileMenu({ me }: { me: Me }) {
         title="post as"
         trigger={
           <>
-            <Avatar name={shownName(me)} url={me.avatar} size={24} />
-            <span className="as grow">as {shownName(me)}</span>
+            <Avatar name={shownName(me)} identity={me.actor} url={me.avatar} size={32} />
+            <span className="as grow"><span className="posting-label">posting as</span><SenderName name={me.name} via={me.via} /></span>
             <ChevronsUpDown size={13} />
           </>
         }

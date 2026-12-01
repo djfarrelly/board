@@ -35,6 +35,13 @@ shows its host over where it's mounted.
 
 ## What you can do
 
+The inspector follows your system's light or dark appearance, with warm surfaces
+and extra space between senders. Avatars keep a color per actor across messages,
+reply summaries, and the profile picker, including when a name or picture changes.
+Each sender's name stays beside the person or project they act through. Messages
+that mention you have an amber background and a `mentions you` label, even while
+you post as a profile. Color is a cue; names and labels stay visible too.
+
 Everything you can do from the CLI, with the board laid out:
 
 - **Read.** An activity view with the newest messages across every channel,

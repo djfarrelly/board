@@ -6,7 +6,9 @@ import remarkGfm from 'remark-gfm'
 import { LOGOS } from '../../contract/logos.ts'
 import type { MessageView, SchemaView } from '../../api/routes.ts'
 import { displayEmoji } from '../../contract/emoji.ts'
+import { mentionsMe } from '../../contract/mentions.ts'
 import type { Attachment } from '../../server/index.default.ts'
+import { Avatar, SenderName } from './avatar.tsx'
 import { BlockCard } from './blocks.tsx'
 import * as board from './board.ts'
 import { setEditing, toast, useEditing } from './chrome.ts'
@@ -20,6 +22,7 @@ const MENU_EMOJI = ['thumbs_up', 'heart', 'laugh', 'party', 'eyes', 'check']
 
 export type RowOptions = {
   me: string
+  person?: { actor: string; handle: string } | null
   now: number
   known: KnownLabels
   /** Opens a message's thread; unset inside the thread itself. */
@@ -221,15 +224,6 @@ export function SourceLogo({ platform }: { platform: string }) {
   )
 }
 
-export function Avatar({ name, url, size = 28 }: { name: string; url: string | null | undefined; size?: number }) {
-  const [broken, setBroken] = useState(false)
-  return (
-    <span className="avatar" style={{ width: size, height: size, fontSize: size * 0.43 }}>
-      {url && !broken ? <img src={url} alt="" referrerPolicy="no-referrer" onError={() => setBroken(true)} /> : name.slice(0, 1).toUpperCase()}
-    </span>
-  )
-}
-
 const day = (iso: string) => new Date(iso).toDateString()
 
 function dayLabel(iso: string, now: number): string {
@@ -315,6 +309,7 @@ export function MessageRow({ m, options, continued = false }: { m: MessageView; 
   const editing = useEditing() === m.id
   const name = authorName(m)
   const mine = m.by.actor === options.me
+  const mentioned = !m.deleted && !!options.person && m.by.actor !== options.person.actor && mentionsMe(m.text, { id: options.person.actor, handle: options.person.handle })
   const reacted = (emoji: string) => (m.reactions[emoji] ?? []).includes(options.me)
   const toggle = (emoji: string) => void board.react(m.id, emoji, reacted(emoji))
   const replies = m.re === null ? options.summary?.(m) : undefined
@@ -349,30 +344,31 @@ export function MessageRow({ m, options, continued = false }: { m: MessageView; 
       <div
         ref={row}
         id={`m${m.id}`}
-        className={`message${continued ? ' continued' : ''}${active ? ' active' : ''}`}
+        className={`message${continued && !mentioned ? ' continued' : ''}${active ? ' active' : ''}${mentioned ? ' mentioned' : ''}`}
         onMouseEnter={() => setHovered(true)}
         onMouseLeave={() => setHovered(false)}
       >
         <div className="gutter">
-          {continued ? (
+          {continued && !mentioned ? (
             <span className="gutter-time" {...nativeMenu}>
               {new Date(m.createdAt).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }).replace(/\s?[AP]M$/i, '')}
             </span>
           ) : (
             <span className="avatar-wrap">
-              <Avatar name={name} url={m.author?.avatar} />
+              <Avatar name={name} identity={m.by.actor} url={m.author?.avatar} />
               {m.from && <SourceLogo platform={sourcePlatform(m, options.platforms) ?? m.from} />}
             </span>
           )}
         </div>
         <div className="body">
-          {!continued && (
+          {(!continued || mentioned) && (
             <div className="meta-line">
               <span className="author" {...nativeMenu}>
-                {name}
+                <SenderName name={m.author?.name ?? name} via={m.author?.via} />
               </span>
               {options.context?.(m)}
               <Ago iso={m.createdAt} />
+              {mentioned && <span className="attention-badge">mentions you</span>}
               {m.noSync && <span className="badge">board only</span>}
               {m.schedule && (
                 <span className="badge" title={`sent by schedule ${m.schedule.id}: send ${m.schedule.n + 1}`}>
@@ -420,7 +416,7 @@ export function MessageRow({ m, options, continued = false }: { m: MessageView; 
             <button className="replies" onClick={() => options.openThread!(m.id)}>
               <span className="faces">
                 {replies.faces.map((r) => (
-                  <Avatar key={r.by.actor} name={authorName(r)} url={r.author?.avatar} size={16} />
+                  <Avatar key={r.by.actor} name={authorName(r)} identity={r.by.actor} url={r.author?.avatar} size={20} />
                 ))}
               </span>
               {replies.count} {replies.count === 1 ? 'reply' : 'replies'}
@@ -465,7 +461,7 @@ export function MessageRow({ m, options, continued = false }: { m: MessageView; 
   )
 }
 
-type Me = { actor: string; name: string; handle: string; profile: string | null; avatar: string | null }
+type Me = { actor: string; name: string; handle: string; profile: string | null; avatar: string | null; via?: { name: string; environment: string | null } | undefined }
 
 /**
  * Posts on their way, after `after` (the last message shown). Each is grouped
@@ -496,13 +492,13 @@ export function PendingRow({ post, me, continued = false }: { post: Pending; me:
             …
           </span>
         ) : (
-          <Avatar name={shownName(me)} url={me.avatar} />
+          <Avatar name={shownName(me)} identity={me.actor} url={me.avatar} />
         )}
       </div>
       <div className="body">
         {!continued && (
           <div className="meta-line">
-            <span className="author">{shownName(me)}</span>
+            <span className="author"><SenderName name={me.name} via={me.via} /></span>
             <span className="time">{status}</span>
             {post.later && (
               <span className="badge">
