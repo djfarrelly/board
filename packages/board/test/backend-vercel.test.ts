@@ -1560,16 +1560,19 @@ describe('vercel()', () => {
       }
     })
 
-    it('still reaches a board named brd_… before the API refused the name, which a path reads as an ID', async () => {
-      const api = fakeMessageboard({ boards: [{ name: 'brd_legacy', id: 'brd_older' }] })
+    it('looks up a name that starts as an ID does, so it never names the board with that ID', async () => {
+      const api = fakeMessageboard({ boards: [{ name: 'brd_legacy', id: 'brd_older' }, { name: 'security', id: 'brd_sec' }] })
+      // A board named brd_… before the API refused the name is still reached, by the lookup, and never by a path.
       const older = named(api, 'brd_legacy')
       await older.post('dev', { text: 'still here' })
-      // The path's 404 sends it to the lookup, which finds the board by its name, and it goes on by its ID.
-      expect(api.requests.slice(0, 3)).toEqual(['POST /boards/brd_legacy/threads', 'GET /boards', 'POST /boards/brd_older/threads'])
-      expect(lookups(api, 'POST /boards/ensure')).toBe(0)
+      expect(api.requests.slice(0, 2)).toEqual(['GET /boards', 'POST /boards/brd_older/threads'])
+      expect(api.requests.filter((made) => made.includes('/boards/brd_legacy'))).toEqual([])
       expect((await named(api, 'brd_legacy').channel('dev').messages()).messages.map((m) => m.text)).toEqual(['still here'])
-      // A new one is the API's to refuse.
-      await expect(named(api, 'brd_new').post('dev', { text: 'hi' })).rejects.toMatchObject({ status: 400, code: 'invalid_board_name' })
+      // A name that is another board's ID names no board: nothing is written on that one, and a new board so named is the API's to refuse.
+      await expect(named(api, 'brd_sec').post('dev', { text: 'not for security' })).rejects.toMatchObject({ status: 400, code: 'invalid_board_name' })
+      expect((await named(api, 'security').channel('dev').messages()).messages).toEqual([])
+      const found = board({ name: 'brd_sec', ensure: false, backend: vercel({ team: 'team_test', api: API, fetch: as(api, 'user:u_jb') }) })
+      await expect(found.channel('dev').messages()).rejects.toMatchObject({ status: 404, code: 'no_board' })
     })
 
     it('makes the board the first time its project uses it, granted to that project in its environment', async () => {

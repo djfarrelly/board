@@ -1005,12 +1005,14 @@ export function createVercel(options: VercelOptions, environment: VercelEnvironm
   /**
    * `/boards/<name>`, as a path names a board that was given no ID: the API takes a board's name
    * where it takes its ID, and the default board's for the team's. Null for a board named by its ID,
-   * and for one named `.` or `..`, which a URL reads as a step in its path: that one is asked for its ID.
+   * and for a name a path would read as something else, which is asked for its ID as a name: `.` or
+   * `..`, a step in a URL's path, and one that starts as an ID does (`brd_`), which the API takes for
+   * an ID, another board's if it has one.
    */
   const namedBoard = (): string | null => {
     if (options.board) return null
     const name = boardNameOf(boardName() ?? DEFAULT_BOARD)
-    return name === '.' || name === '..' ? null : `/boards/${encodeURIComponent(name)}`
+    return name === '.' || name === '..' || name.startsWith('brd_') ? null : `/boards/${encodeURIComponent(name)}`
   }
   /** A path on the board: by its ID where that's known, and else by its name, so nothing is asked for it first. */
   const onBoard = async (who: Who, path = '') => `${(board === null ? namedBoard() : null) ?? (await boardById(who))}${path}`

@@ -155,7 +155,9 @@ export const acmeGeneral = board({ team: 'acme' })
   the name you gave or as General, so a process's first request is the one you
   asked for. Vercel's API takes a name wherever it takes a board's ID, and
   tells them apart by how an ID starts: it refuses a new board named `brd_…`
-  with 400 `invalid_board_name`.
+  with 400 `invalid_board_name`. A name that starts that way, or is `.` or
+  `..`, is looked up first, so it's never read as a board's ID or as a step in
+  the path.
 - **`board({ name })` makes the board** the first time anyone uses a name the
   team has none for: this project's own code, and a person too (`next dev`
   with a login, a script). Vercel's API grants a project's new board to that
