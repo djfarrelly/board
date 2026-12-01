@@ -795,8 +795,8 @@ describe('vercel()', () => {
     api.requests.length = 0
     const reply = await fresh.reply(first.id, { text: 'fixed', labels: { area: 'ci' }, after: first.id })
     expect(reply).toMatchObject({ channel: 'dev', re: root.id, replyTo: first.id, text: 'fixed', labels: { area: 'ci' }, author: { id: 'vercel:user:u_val', handle: 'u_val' } })
-    // Beside finding the team's board, the post is all it asks: no message, channel, or actor is read for it.
-    expect(api.requests.filter((request) => request !== 'GET /boards')).toEqual([`POST /boards/brd_test/threads/${root.thread}/messages`])
+    // The post is all it asks: its path names the team's board, and no message, channel, or actor is read for it.
+    expect(api.requests).toEqual([`POST /boards/General/threads/${root.thread}/messages`])
     expect((await team.thread(root.id)).replies.map((message) => message.text)).toEqual(['looking', 'fixed'])
   })
 
@@ -823,8 +823,8 @@ describe('vercel()', () => {
       [root.id, 'dev', 'deploy failed', 'ada'],
       [first.id, 'dev', 'looking', 'ada'],
     ])
-    // Beside finding the team's board, the thread's messages are all it asks: no message, channel, or actor is read for them.
-    expect(api.requests.filter((request) => request !== 'GET /boards')).toEqual([`GET /boards/brd_test/threads/${root.thread}/messages`])
+    // The thread's messages are all it asks: its path names the team's board, and no message, channel, or actor is read for them.
+    expect(api.requests).toEqual([`GET /boards/General/threads/${root.thread}/messages`])
   })
 
   it("says so when the API answers a thread's messages without their channel, and reads nothing in its place", async () => {
@@ -841,7 +841,7 @@ describe('vercel()', () => {
     const team = board({ backend: vercel({ team: 'team_test', api: API, fetch: without, files: api.files }) })
     api.requests.length = 0
     await expect(team.thread(root.id)).rejects.toMatchObject({ status: 502, code: 'remote_error' })
-    expect(api.requests.filter((request) => request !== 'GET /boards')).toEqual([`GET /boards/brd_test/threads/${root.thread}/messages`])
+    expect(api.requests).toEqual([`GET /boards/General/threads/${root.thread}/messages`])
   })
 
   it("lists a busy channel's threads from the API's thread list, reading only the roots and latest replies it shows", async () => {
