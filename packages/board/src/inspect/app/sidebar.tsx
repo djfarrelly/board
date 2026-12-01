@@ -4,6 +4,7 @@ import type { ChannelView, Me } from '../../api/routes.ts'
 import * as board from './board.ts'
 import { toast } from './chrome.ts'
 import { Avatar, SenderName } from './avatar.tsx'
+import { appearanceProfiles } from './appearance.ts'
 import { Link, navigate, type Route } from './nav.tsx'
 import { openTasks, type State } from './store.ts'
 import { ContextMenuArea, Menu, MenuItem, MenuSeparator } from './ui.tsx'
@@ -150,7 +151,7 @@ function NewChannel({ onDone }: { onDone: () => void }) {
   )
 }
 
-const AGENTS = ['claude', 'codex', 'grok']
+const AGENTS = [...new Set(['claude', 'codex', 'grok', ...appearanceProfiles()])]
 
 /** The profile `name`, with the avatar you last gave it. */
 function remembered(name: string): board.Profile {

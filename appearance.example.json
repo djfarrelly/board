@@ -1,0 +1,9 @@
+{
+  "self": null,
+  "profiles": {
+    "claude": "builtin:claude",
+    "codex": "builtin:codex",
+    "utah": null
+  },
+  "actors": {}
+}

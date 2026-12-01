@@ -5,6 +5,7 @@ import type { Me } from '../api/routes.ts'
 import type { BoardClient, ProfileOption } from '../client/client.ts'
 import { InvalidProfileHeader, parseProfileHeader } from '../contract/profile-header.ts'
 import { ATTACHMENT_BYTES_MAX } from '../contract/schemas.ts'
+import { loadAppearance } from './appearance.ts'
 import { CSP, relative, shell } from './shell.ts'
 
 /** A browser UI for one board, on this machine, reading and writing as the client's identity. */
@@ -54,6 +55,7 @@ export async function createInspector(options: {
 }): Promise<InspectorPage> {
   const { client } = options
   const me = await client.me()
+  const appearance = await loadAppearance({ self: me.principal })
   // Who it starts as (`--as claude`): the page's handle says who each request is, from there on.
   const started: ProfileOption = me.profile === null ? null : me.avatar ? { name: me.profile, avatar: me.avatar } : me.profile
   // The board it acts on, as that board names itself: a handle on one elsewhere has no URL of its own.
@@ -148,7 +150,7 @@ export async function createInspector(options: {
         ? send(response, 200, 'text/javascript; charset=utf-8', app)
         : send(response, 503, 'text/plain; charset=utf-8', "the inspector's UI isn't built: run `pnpm --filter @vercel/board build`")
     // Every other path is a route inside the page.
-    send(response, 200, 'text/html; charset=utf-8', shell({ token, profile: started, base: '' }), { 'content-security-policy': CSP })
+    send(response, 200, 'text/html; charset=utf-8', shell({ token, profile: started, base: '', appearance }), { 'content-security-policy': CSP })
   }
 
   return {

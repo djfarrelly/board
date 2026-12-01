@@ -1,6 +1,7 @@
 import type { ProfileOption } from '../client/client.ts'
 import { VERSION } from '../version.ts'
 import { CSS } from './style.ts'
+import type { Appearance } from './appearance-types.ts'
 
 // What every inspector serves alike, on this machine (`server.ts`) or in your app (`handler.ts`):
 // the page's HTML, its policy, and which proxied paths it refuses.
@@ -12,7 +13,7 @@ const attribute = (value: string) => value.replace(/[&<>"']/g, (char) => `&#${ch
  * the path it's served under (`''` at a server's root), which its bundle, its proxy, and its links
  * are under too.
  */
-export const shell = ({ token, profile, base, named = false }: { token: string; profile: ProfileOption; base: string; named?: boolean }) => `<!doctype html>
+export const shell = ({ token, profile, base, named = false, appearance }: { token: string; profile: ProfileOption; base: string; named?: boolean; appearance?: Appearance }) => `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -20,6 +21,7 @@ export const shell = ({ token, profile, base, named = false }: { token: string; 
 <meta name="inspect-token" content="${attribute(token)}">
 <meta name="inspect-profile" content="${attribute(JSON.stringify(profile))}">
 <meta name="inspect-base" content="${attribute(base)}">
+${appearance ? `<meta name="inspect-appearance" content="${attribute(JSON.stringify(appearance))}">\n` : ''}\
 ${named ? '<meta name="inspect-named" content="1">\n' : ''}<title>board</title>
 <style>${CSS}</style>
 </head>

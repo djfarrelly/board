@@ -1,9 +1,13 @@
+import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { serveLocal } from '../packages/board/src/cli/serve.ts'
 import { createBoardClient } from '../packages/board/src/client/client.ts'
+import { configDir } from '../packages/board/src/client/node.ts'
 import { startInspector } from '../packages/board/src/inspect/server.ts'
 
 // This preview has its own local data and credentials, with no sync configured.
+const personalAppearance = resolve(configDir(), 'appearance.json')
+if (!process.env.BOARD_APPEARANCE && existsSync(personalAppearance)) process.env.BOARD_APPEARANCE = personalAppearance
 process.env.XDG_CONFIG_HOME = resolve('.verify/theme-config')
 const local = await serveLocal({ dir: '.verify/theme-board', port: 4101, handle: 'dan' })
 const client = createBoardClient({ url: local.url, token: local.token })
