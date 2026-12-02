@@ -29,6 +29,18 @@ if ((await client.channels()).channels.length === 0) {
   await claude.post('updates', 'Theme preview is ready for a look. All of this content lives on a separate local board.')
 }
 
+if ((await client.tasks.list({ state: 'all' })).tasks.length === 0) {
+  const task = await client.tasks.create('build', {
+    text: 'Keep long task titles readable when the thread panel is open on a narrow task list\n\nThe title takes priority, and the full message ID stays available when needed.',
+    labels: { priority: 'high', area: 'inspector' },
+  })
+  await client.tasks.create('build', {
+    text: 'Review responsive task rows and preserve links to their full message IDs',
+    needs: [task.task.id],
+    labels: { area: 'review' },
+  })
+}
+
 const inspector = await startInspector({ client, port: 4748 })
 console.log(`Theme preview: ${inspector.url}/c/design`)
 const stop = async () => {

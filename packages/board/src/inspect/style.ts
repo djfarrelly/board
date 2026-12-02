@@ -532,29 +532,27 @@ button.file:hover { background: var(--shade-hover); color: var(--bright); }
 .task-head .task-state { font-size: 13px; font-weight: 600; }
 .task-card .hint { margin: 0; }
 
-.task-rows { display: grid; }
-.task-row { display: grid; grid-template-columns: 88px minmax(0, 1fr) auto auto 30px; align-items: center; gap: 14px; padding: 5px 20px; outline: none; }
+.task-rows { display: grid; container-type: inline-size; }
+.task-row { display: grid; grid-template-columns: 88px minmax(0, 1fr) 36px; align-items: start; gap: 12px; padding: 14px 20px; outline: none; }
 .task-row:hover, .task-row[aria-current] { background: var(--shade); }
+.task-row[aria-current] { background: var(--accent-transparent); }
 .task-row:focus-visible { outline: 2px dashed var(--accent); outline-offset: -2px; }
-.task-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dim); }
-.task-title .label { margin-left: 6px; vertical-align: 1px; }
-.task-now { max-width: 36ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; }
+.task-details { display: grid; gap: 6px; min-width: 0; }
+.task-title { display: block; min-width: 0; overflow-wrap: anywhere; color: var(--bright); font-size: 14px; font-weight: 600; line-height: 1.5; }
+.task-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; }
+.task-id { color: var(--faint); font-family: var(--mono); font-size: 11px; white-space: nowrap; }
+.task-meta .label { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.task-now { min-width: 0; overflow-wrap: anywhere; color: var(--muted); font-size: 12px; }
+.task-now:empty { display: none; }
 .task-now .needs { display: inline; }
 .task-now .need + .need { margin-left: 8px; }
-.task-where { color: var(--faint); font-size: 12px; white-space: nowrap; }
+.task-where { min-width: 0; overflow-wrap: anywhere; color: var(--faint); font-size: 12px; }
 .task-row .time { text-align: right; }
 .task-places { display: grid; padding: 0 12px; }
 .task-place { display: flex; align-items: center; gap: 12px; padding: 5px 8px; color: var(--dim); }
 .task-place:hover { background: var(--shade); color: var(--bright); }
 .task-place .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-place .count { color: var(--faint); font-size: 12px; white-space: nowrap; }
-@media (max-width: 700px) {
-  .task-row { grid-template-columns: 88px minmax(0, 1fr) 30px; row-gap: 0; }
-  .task-where { display: none; }
-  .task-now { grid-column: 2 / -1; grid-row: 2; max-width: none; }
-  .task-now:empty { display: none; }
-}
-
 .composer-task { display: flex; gap: 6px; margin: 8px 8px 0; }
 .composer-task .suggest { flex: 1; }
 .composer-task .prefix { margin-right: 8px; font-size: 11px; white-space: nowrap; }
@@ -679,5 +677,13 @@ button.file:hover { background: var(--shade-hover); color: var(--bright); }
    own size, whatever its selector. A desktop keeps the sizes above. --- */
 @media (pointer: coarse) {
   input, textarea, select { font-size: 16px !important; }
+}
+
+/* The task list can be narrow on a wide screen when the thread pane is open. */
+@container (max-width: 480px) {
+  .task-row { grid-template-columns: minmax(0, 1fr) 36px; gap: 8px 12px; }
+  .task-row > .task-state { grid-column: 1; grid-row: 1; }
+  .task-row > .time { grid-column: 2; grid-row: 1; }
+  .task-details { grid-column: 1 / -1; grid-row: 2; }
 }
 `

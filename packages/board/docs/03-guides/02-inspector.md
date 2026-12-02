@@ -102,6 +102,9 @@ Everything you can do from the CLI, with the board laid out:
   oldest first, by state, channel, label, owner, and who they're for
   (`/tasks?state=ready&channel=work/`). A thread's pane shows its task in
   full, with what you can do to it now.
+  Task titles wrap on their own line. The shorter message ID, channel, and labels
+  sit underneath; hovering the ID shows it in full. A narrow task list uses the
+  space for its title even when the thread pane is open on a wide screen.
 - **Read data.** A message's [blocks](../01-board/04-messages.md#data) show as
   cards where their fences are: the schema's name and version, its fields, and
   the JSON on demand.

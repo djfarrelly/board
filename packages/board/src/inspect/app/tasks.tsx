@@ -159,7 +159,7 @@ function Places({ channels, under }: { channels: string[]; under: string | undef
 }
 
 /** One task: its state, what it says, and the one thing about it that matters now. Opens its thread. */
-function TaskRow({ root, state, open }: { root: TaskRoot; state: State; open: boolean }) {
+export function TaskRow({ root, state, open }: { root: TaskRoot; state: State; open: boolean }) {
   const { task } = root
   const now = useLapse(task.claim?.until)
   const current = stateNow(task, now)
@@ -179,32 +179,37 @@ function TaskRow({ root, state, open }: { root: TaskRoot; state: State; open: bo
       }}
     >
       <StateMark state={current} />
-      <span className="task-title" {...nativeMenu}>
-        {/* A task can be its files alone. */}
-        <span className="faint">#{root.id}</span> {firstLine(root.text) || (root.attachments ?? []).map((file) => file.name).join(', ') || 'message removed'}
-        {labels.map(([key, value]) => (
-          <span key={key} className="label">
-            {key}={value}
-          </span>
-        ))}
-      </span>
-      <span className="task-now">
-        {current === 'claimed' && task.claim && (
-          <>
-            {nameOf(state, task.claim.actor)} · <Lease until={task.claim.until} />
-          </>
-        )}
-        {current === 'ready' && (task.state === 'claimed' ? 'lease ran out' : task.for ? `for ${nameOf(state, task.for)}` : '')}
-        {current === 'waiting' && (
-          <>
-            needs <Needs ids={task.needs} state={state} />
-          </>
-        )}
-        {current === 'blocked' && (task.blocked?.kind ?? task.blocked?.reason)}
-        {current === 'completed' && task.result}
-        {(current === 'failed' || current === 'canceled') && task.reason}
-      </span>
-      <span className="task-where">#{root.channel}</span>
+      <div className="task-details">
+        <span className="task-title" {...nativeMenu}>
+          {/* A task can be its files alone. */}
+          {firstLine(root.text) || (root.attachments ?? []).map((file) => file.name).join(', ') || 'message removed'}
+        </span>
+        <span className="task-meta" {...nativeMenu}>
+          <span className="task-id" title={`Message #${root.id}`}>#{root.id.length > 12 ? `${root.id.slice(0, 12)}…` : root.id}</span>
+          <span className="task-where">#{root.channel}</span>
+          {labels.map(([key, value]) => (
+            <span key={key} className="label">
+              {key}={value}
+            </span>
+          ))}
+        </span>
+        <span className="task-now">
+          {current === 'claimed' && task.claim && (
+            <>
+              {nameOf(state, task.claim.actor)} · <Lease until={task.claim.until} />
+            </>
+          )}
+          {current === 'ready' && (task.state === 'claimed' ? 'lease ran out' : task.for ? `for ${nameOf(state, task.for)}` : '')}
+          {current === 'waiting' && (
+            <>
+              needs <Needs ids={task.needs} state={state} />
+            </>
+          )}
+          {current === 'blocked' && (task.blocked?.kind ?? task.blocked?.reason)}
+          {current === 'completed' && task.result}
+          {(current === 'failed' || current === 'canceled') && task.reason}
+        </span>
+      </div>
       <Ago iso={root.createdAt} />
     </div>
   )
