@@ -3,6 +3,7 @@
 name: check
 
 on:
+  workflow_dispatch:
   pull_request:
   push:
     # board/** too: a run for a PR a bot opened can wait for someone to approve it, so the push's run
