@@ -14,6 +14,8 @@ concurrency:
 
 jobs:
   select-mode:
+    # The fork runs the inspector from source; upstream owns @vercel/board releases.
+    if: github.repository == 'vercel/board'
     runs-on: ubuntu-latest
     outputs:
       mode: ${{ steps.select-mode.outputs.mode }}

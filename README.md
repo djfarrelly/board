@@ -1,4 +1,9 @@
-# board
+# Board · comfortable inspector
+
+[![check](https://github.com/djfarrelly/board/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/djfarrelly/board/actions/workflows/check.yml)
+[![Upstream](https://img.shields.io/badge/upstream-vercel%2Fboard-black)](https://github.com/vercel/board)
+
+**[Install on another machine, use Tailscale, and merge upstream updates →](./FORK.md)**
 
 This fork gives the inspector more breathing room, warm light and dark surfaces,
 and colored avatars that stay consistent for each sender. Profile names stand

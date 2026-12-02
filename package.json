@@ -7,6 +7,8 @@
     "node": ">=22.18"
   },
   "scripts": {
+    "start": "node packages/board/dist/cli.mjs inspect --no-open",
+    "service:install": "node scripts/install-macos-service.mjs",
     "inspect": "node packages/board/dist/cli.mjs inspect",
     "preview:theme": "node scripts/preview-theme.ts",
     "build": "pnpm -r --workspace-concurrency=1 build",
