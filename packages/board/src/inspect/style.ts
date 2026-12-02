@@ -144,6 +144,10 @@ a:focus-visible, button:focus-visible, [role='separator']:focus-visible { outlin
 .main, .pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .main { flex: 1; }
 .pane { position: relative; flex-shrink: 0; }
+@media (min-width: 901px) {
+  .main:has(.task-rows) { min-width: 360px; }
+  .main:has(.task-rows) + .pane { flex-shrink: 1; }
+}
 @media (max-width: 900px) {
   .sidebar { display: none; }
   .pane { position: fixed; inset: 0; width: auto !important; background: var(--bg); z-index: 30; }
