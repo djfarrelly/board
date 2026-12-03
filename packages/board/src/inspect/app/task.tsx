@@ -3,7 +3,7 @@ import { useEffect, useReducer, useRef, useState, type ReactNode } from 'react'
 import * as board from './board.ts'
 import { here, Link } from './nav.tsx'
 import { isTask, moves, nameOf, profilesOf, stateNow, type State, type TaskRoot, type TaskState, type Viewer } from './store.ts'
-import { AskForm, Menu, MenuItem, MenuSeparator, nativeMenu, Panel, type AskProps } from './ui.tsx'
+import { AskForm, LabelEditor, Menu, MenuItem, MenuSeparator, nativeMenu, Panel, type AskProps, type KnownLabels } from './ui.tsx'
 import { clock, firstLine } from './words.ts'
 
 // A task is a thread with a state, so it shows as one more line on its root: the state, who holds
@@ -123,12 +123,15 @@ const HOLD_KINDS = ['needs_input', 'awaiting_approval']
 type Asked = 'complete' | 'fail' | 'block' | 'assign' | 'cancel'
 
 /** A task in full, at the top of its thread: its facts, and what you can do to it now. */
-export function TaskCard({ root, state, viewer }: { root: TaskRoot; state: State; viewer: Viewer }) {
+export function TaskCard({ root, state, viewer, known }: { root: TaskRoot; state: State; viewer: Viewer; known: KnownLabels }) {
   const { task } = root
   const now = useLapse(task.claim?.until)
   const current = stateNow(task, now)
   const lapsed = task.state === 'claimed' && current !== 'claimed'
   const can = moves(state, root, viewer, now)
+  const canLabel = !root.deleted && viewer.may('label', root.channel)
+  const labels = Object.entries(root.labels).filter(([key]) => !key.startsWith('board.'))
+  const [labelsOpen, setLabelsOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const run = (write: Promise<unknown>) => {
     setBusy(true)
@@ -295,9 +298,30 @@ export function TaskCard({ root, state, viewer }: { root: TaskRoot; state: State
           </>
         )}
       </dl>
-      {(next.length > 0 || more.length > 0) && (
+      {labels.length > 0 && (
+        <div className="chips">
+          {labels.map(([key, value]) => canLabel ? (
+            <button key={key} className="label" title={`edit ${key}`} onClick={() => setLabelsOpen(true)}>
+              <span className="label-text">{key}={value}</span>
+            </button>
+          ) : (
+            <span key={key} className="label"><span className="label-text">{key}={value}</span></span>
+          ))}
+        </div>
+      )}
+      {(next.length > 0 || more.length > 0 || canLabel) && (
         <div className="acts" ref={acts}>
           {next}
+          {canLabel && (
+            <Panel title="task labels" trigger="labels…" triggerTitle="edit task labels" triggerClass="act" open={labelsOpen} onOpenChange={setLabelsOpen}>
+              <LabelEditor
+                labels={root.labels}
+                known={known}
+                onSet={(key, value) => void board.label(root.id, { [key]: value }, [])}
+                onUnset={(key) => void board.label(root.id, {}, [key])}
+              />
+            </Panel>
+          )}
           {more.length > 0 && (
             <Menu className="act" title="more" trigger={<Ellipsis size={14} strokeWidth={1.75} />}>
               {more}

@@ -412,7 +412,7 @@ function ThreadPane(props: { id: string; target: Where['target']; state: State; 
           <X size={15} strokeWidth={1.75} />
         </button>
       </Header>
-      {t && isTask(t.root) && <TaskCard root={t.root} state={state} viewer={viewer} />}
+      {t && isTask(t.root) && <TaskCard root={t.root} state={state} viewer={viewer} known={props.known} />}
       {(synced.length > 0 || scheduled.length > 0) && (
         <dl className="facts thread-facts" {...nativeMenu}>
           {synced.length > 0 && (

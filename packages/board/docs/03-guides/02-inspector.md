@@ -105,6 +105,9 @@ Everything you can do from the CLI, with the board laid out:
   Task titles wrap on their own line. The shorter message ID, channel, and labels
   sit underneath; hovering the ID shows it in full. A narrow task list uses the
   space for its title even when the thread pane is open on a wide screen.
+  Open a task and choose **labels…** beside its actions to add, replace, or remove
+  labels. Its current labels also open the editor. The board's `board.` labels
+  stay under its task controls.
 - **Read data.** A message's [blocks](../01-board/04-messages.md#data) show as
   cards where their fences are: the schema's name and version, its fields, and
   the JSON on demand.
